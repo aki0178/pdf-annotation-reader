@@ -1,0 +1,34 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build fixed-name zip
+        run: |
+          mkdir -p dist/pdf-annotation-reader
+          rsync -a --exclude '.git/' --exclude '.github/' --exclude '.venv/' --exclude '__pycache__/' --exclude 'samples/*.pdf' ./ dist/pdf-annotation-reader/
+          chmod +x dist/pdf-annotation-reader/*.command
+          cd dist
+          zip -qr pdf-annotation-reader.zip pdf-annotation-reader
+      - name: Publish latest release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(cat VERSION.txt)"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dist/pdf-annotation-reader.zip --clobber
+            gh release edit latest --title "PDF注釈リーダー $VERSION" --notes "Version $VERSION"
+          else
+            gh release create latest dist/pdf-annotation-reader.zip --title "PDF注釈リーダー $VERSION" --notes "Version $VERSION"
+          fi
