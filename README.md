@@ -89,4 +89,4 @@ Windowsでは `.venv\Scripts\python -m unittest discover -s tests -v`。
 
 リポジトリ: https://github.com/aki0178/pdf-annotation-reader
 
-`main` へ更新すると、GitHub Actionsが固定名の `pdf-annotation-reader.zip` をReleaseへ公開する。Mac/Windowsランチャーは起動時に最新版を自動ダウンロードする。
+`main` へ更新すると、GitHub Actionsが `scripts/release.sh` を実行し、固定名の `pdf-annotation-reader.zip` をReleaseへ公開する。Release処理の変更は通常ファイルである `scripts/release.sh` 側で行う。Mac/Windowsランチャーは起動時に最新版を自動ダウンロードする。
