@@ -1,0 +1,4 @@
+PySide6-Essentials==6.8.*
+PyMuPDF==1.26.*
+pikepdf==9.3.0
+fonttools

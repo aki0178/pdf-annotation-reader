@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import fitz
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from pdf_annotation_reader.annotation_service import AnnotationService
+from pdf_annotation_reader.config import Config
+from pdf_annotation_reader.geometry import (
+    mirror_annotations_across_line,
+    point_symmetry_annotations,
+    select_by_rectangle,
+    set_annotation_angle_about_center,
+)
+from pdf_annotation_reader.models import Rect
+from pdf_annotation_reader.pdf_core import PdfDocument, pdf_number_text
+
+
+class CoreTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = Config.load(ROOT / "config/defaults.toml", ROOT / "config/user.toml")
+
+    def test_config_defaults(self) -> None:
+        self.assertEqual(self.config.get("annotation.font_family"), "MS Pゴシック")
+        self.assertEqual(self.config.get("rotation.shift_snap_degrees"), 15.0)
+        self.assertTrue(self.config.get("files.backup_on_open"))
+
+    def test_pdf_number_text_preserves_hex_string(self) -> None:
+        self.assertEqual(
+            pdf_number_text("1e-05 0 <511693E40637> Tj"),
+            "0.00001 0 <511693E40637> Tj",
+        )
+
+    def test_rectangle_selection_direction(self) -> None:
+        service = AnnotationService(self.config)
+        inside = service.create(0, "textbox", Rect(10, 10, 20, 20), "inside")
+        crossing = service.create(0, "textbox", Rect(90, 10, 30, 20), "crossing")
+        selection = Rect(0, 0, 100, 100)
+        self.assertEqual(
+            [a.text for a in select_by_rectangle([inside, crossing], selection, False)],
+            ["inside"],
+        )
+        self.assertEqual(
+            [a.text for a in select_by_rectangle([inside, crossing], selection, True)],
+            ["inside", "crossing"],
+        )
+
+    def test_rotation_keeps_annotation_center(self) -> None:
+        service = AnnotationService(self.config)
+        annotation = service.create(0, "textbox", Rect(100, 80, 60, 30), "rotate")
+        center = annotation.rect.center
+        set_annotation_angle_about_center(annotation, 45)
+        self.assertEqual(annotation.rect.center, center)
+        self.assertEqual(annotation.angle_degrees, 45)
+
+    def test_mirror_line_and_point_symmetry(self) -> None:
+        service = AnnotationService(self.config)
+        first = service.create(0, "rectangle", Rect(10, 10, 20, 10), "")
+        second = service.create(0, "rectangle", Rect(10, 40, 20, 10), "")
+        mirror_annotations_across_line([first, second], (100, 0), (100, 100), True)
+        self.assertEqual(first.rect.center, (180, 15))
+        self.assertEqual(second.rect.center, (180, 45))
+
+        point_symmetry_annotations([first], (100, 100), False)
+        self.assertEqual(first.rect.center, (20, 185))
+        self.assertEqual(first.angle_degrees, 0)
+
+    def test_mirror_shape_choice(self) -> None:
+        service = AnnotationService(self.config)
+        annotation = service.create(0, "rectangle", Rect(10, 10, 20, 10), "")
+        annotation.angle_degrees = 30
+        mirror_annotations_across_line([annotation], (100, 0), (100, 100), False)
+        self.assertEqual(annotation.angle_degrees, 30)
+        mirror_annotations_across_line([annotation], (100, 0), (100, 100), True)
+        self.assertEqual(annotation.angle_degrees, 150)
+
+    def test_backup_and_annotation_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.pdf"
+            doc = fitz.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((72, 72), "Sample drawing")
+            page.draw_rect(fitz.Rect(100, 150, 220, 260))
+            doc.save(path)
+            doc.close()
+
+            document = PdfDocument(path, self.config)
+            self.assertTrue(Path(str(path) + ".bak").exists())
+            service = AnnotationService(self.config)
+            annotation = service.create(
+                0, "textbox", Rect(100, 100, 180, 48), "日本語テスト ABC"
+            )
+            annotation.angle_degrees = 15
+            document.annotations.append(annotation)
+            document.save()
+            document.close()
+
+            reopened = PdfDocument(path, self.config)
+            self.assertEqual(len(reopened.annotations), 1)
+            loaded = reopened.annotations[0]
+            self.assertEqual(loaded.text, "日本語テスト ABC")
+            self.assertEqual(loaded.angle_degrees, 15)
+            self.assertAlmostEqual(loaded.rect.x, 100)
+            self.assertAlmostEqual(loaded.rect.y, 100)
+            reopened.close()
+            self.assertLess(path.stat().st_size, 1_000_000)
+
+
+if __name__ == "__main__":
+    unittest.main()

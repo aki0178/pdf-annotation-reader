@@ -1,0 +1,671 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import fitz
+import pikepdf
+from fontTools import subset
+from fontTools.ttLib import TTFont
+
+from .config import Config
+from .geometry import annotation_bounds
+from .models import Annotation, Rect
+
+
+def pdf_number_text(text: str) -> str:
+    """PDFの数値表記では指数表記を使えないため、通常の小数へ直す。"""
+
+    def replace(match: re.Match[str]) -> str:
+        value = float(match.group(0))
+        return f"{value:.8f}".rstrip("0").rstrip(".") or "0"
+
+    # <...> 内は文字列データなので、指数表記に見えても変換しない。
+    parts = re.split(r"(<[^>]*>)", text)
+    return "".join(
+        part
+        if part.startswith("<")
+        else re.sub(r"-?\d+(?:\.\d+)?[eE][+-]?\d+", replace, part)
+        for part in parts
+    )
+
+
+def hex_to_rgb(value: str) -> tuple[float, float, float]:
+    value = value.lstrip("#")
+    if len(value) != 6:
+        return (0.0, 0.0, 0.0)
+    return tuple(int(value[i : i + 2], 16) / 255 for i in (0, 2, 4))  # type: ignore[return-value]
+
+
+def rgb_to_hex(rgb: Iterable[float]) -> str:
+    values = [max(0, min(255, round(float(v) * 255))) for v in rgb]
+    while len(values) < 3:
+        values.append(0)
+    return "#{:02X}{:02X}{:02X}".format(*values[:3])
+
+
+def create_backup(path: Path, config: Config) -> Path | None:
+    if not config.get("files.backup_on_open", True):
+        return None
+    suffix = str(config.get("files.backup_suffix", ".bak"))
+    backup = path.with_name(path.name + suffix)
+    if backup.exists() and not config.get("files.backup_overwrite_existing", True):
+        return backup
+    shutil.copy2(path, backup)
+    return backup
+
+
+@dataclass
+class PageInfo:
+    index: int
+    width_pt: float
+    height_pt: float
+    rotation: int
+
+
+class FontResolver:
+    KNOWN_FILES = {
+        "MS Pゴシック": ["msgothic.ttc", "MS-PGothic.ttf"],
+        "MS PGothic": ["msgothic.ttc"],
+        "Yu Gothic": ["YuGothR.ttc", "YuGothic.ttf", "yugothic.ttf"],
+        "Hiragino Sans": ["Hiragino Sans GB.ttc", "ヒラギノ角ゴシック W3.ttc"],
+        "Noto Sans CJK JP": ["NotoSansCJK-Regular.ttc", "NotoSansJP-Regular.otf"],
+        "Noto Sans JP": ["NotoSansJP-Regular.otf", "NotoSansCJK-Regular.ttc"],
+    }
+    SEARCH_DIRS = [
+        Path("C:/Windows/Fonts"),
+        Path("/System/Library/Fonts"),
+        Path("/Library/Fonts"),
+        Path.home() / "Library/Fonts",
+        Path("/usr/share/fonts"),
+        Path("/usr/local/share/fonts"),
+    ]
+
+    def resolve(self, family: str, fallbacks: list[str]) -> tuple[Path | None, str | None]:
+        for candidate_family in [family, *fallbacks]:
+            path = self._find(candidate_family)
+            if path:
+                return path, candidate_family
+        return None, None
+
+    def _find(self, family: str) -> Path | None:
+        filenames = self.KNOWN_FILES.get(family, [])
+        for directory in self.SEARCH_DIRS:
+            if not directory.exists():
+                continue
+            for filename in filenames:
+                direct = directory / filename
+                if direct.exists():
+                    return direct
+                matches = list(directory.rglob(filename))
+                if matches:
+                    return matches[0]
+        # Linuxではfontconfigへ問い合わせる。代替フォントを誤認しないよう、
+        # 返ってきたファミリー名が一致した場合だけ採用する。
+        try:
+            result = subprocess.run(
+                ["fc-match", "-f", "%{family}\n%{file}", family],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            lines = result.stdout.strip().splitlines()
+            if result.returncode == 0 and len(lines) >= 2:
+                families = [name.strip() for name in lines[0].split(",")]
+                path = Path(lines[1].strip())
+                if family in families and path.exists():
+                    return path
+        except Exception:
+            pass
+        return None
+
+
+class EmbeddedFont:
+    def __init__(self, font_path: Path, family: str, characters: set[str]):
+        self.font_path = font_path
+        self.family = family
+        self.characters = characters
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.subset_path = Path(self._tmpdir.name) / "subset.ttf"
+        self._build_subset()
+        self.font = TTFont(self.subset_path)
+        self.cmap = self.font.getBestCmap() or {}
+        self.glyph_order = self.font.getGlyphOrder()
+        self.units_per_em = self.font["head"].unitsPerEm
+        self.ascent = self.font["hhea"].ascent
+        self.descent = self.font["hhea"].descent
+        self.bbox = (
+            self.font["head"].xMin,
+            self.font["head"].yMin,
+            self.font["head"].xMax,
+            self.font["head"].yMax,
+        )
+
+    def _font_number(self) -> int:
+        if self.font_path.suffix.lower() != ".ttc":
+            return 0
+        from fontTools.ttLib import TTCollection
+
+        collection = TTCollection(str(self.font_path))
+        wanted = self.family.replace(" ", "").lower()
+        for index, font in enumerate(collection.fonts):
+            names = []
+            for record in font["name"].names:
+                try:
+                    names.append(record.toUnicode())
+                except Exception:
+                    pass
+            normalized = [name.replace(" ", "").lower() for name in names]
+            if wanted in normalized:
+                return index
+        # MS Gothic系TTCでは、見つからなければ先頭を使う。
+        return 0
+
+    def _build_subset(self) -> None:
+        font = TTFont(str(self.font_path), fontNumber=self._font_number())
+        options = subset.Options(
+            retain_gids=False,
+            notdef_outline=True,
+            recommended_glyphs=True,
+            layout_features="*",
+            name_IDs="*",
+            legacy_kern=True,
+        )
+        subsetter = subset.Subsetter(options=options)
+        subsetter.populate(text="".join(sorted(self.characters)))
+        subsetter.subset(font)
+        font.save(self.subset_path)
+
+    def glyph_id(self, char: str) -> int:
+        glyph_name = self.cmap.get(ord(char), ".notdef")
+        # CID-keyed CFFでは、PDFのコードはグリフ順序ではなくCIDそのもの。
+        if ("CFF " in self.font or "CFF2" in self.font) and glyph_name.startswith("cid"):
+            try:
+                return int(glyph_name[3:])
+            except ValueError:
+                pass
+        try:
+            return self.glyph_order.index(glyph_name)
+        except ValueError:
+            return 0
+
+    def encode(self, text: str) -> str:
+        return "".join(f"{self.glyph_id(char):04X}" for char in text)
+
+    def width_1000(self, glyph_id: int, char: str | None = None) -> float:
+        if char is not None:
+            glyph_name = self.cmap.get(ord(char), ".notdef")
+        elif glyph_id < len(self.glyph_order):
+            glyph_name = self.glyph_order[glyph_id]
+        else:
+            return 1000.0
+        advance = self.font["hmtx"][glyph_name][0]
+        return advance * 1000 / self.units_per_em
+
+    def to_unicode_cmap(self) -> bytes:
+        entries = []
+        for char in sorted(self.characters):
+            entries.append(f"<{self.glyph_id(char):04X}> <{ord(char):04X}>")
+        body = "\n".join(entries)
+        return f"""/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+{len(entries)} beginbfchar
+{body}
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+""".encode("ascii")
+
+    def pdf_font_object(self, pdf: pikepdf.Pdf) -> pikepdf.Object:
+        is_cff = "CFF " in self.font or "CFF2" in self.font
+        if is_cff:
+            # FontFile3 / CIDFontType0C にはOpenType全体ではなくCFF表そのものを入れる。
+            table = "CFF " if "CFF " in self.font else "CFF2"
+            font_bytes = self.font.getTableData(table)
+        else:
+            font_bytes = self.subset_path.read_bytes()
+        font_file = pdf.make_stream(font_bytes)
+        if is_cff:
+            font_file.Subtype = pikepdf.Name("/CIDFontType0C")
+        else:
+            font_file.Length1 = len(font_bytes)
+        scale = 1000 / self.units_per_em
+        descriptor = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name("/FontDescriptor"),
+                FontName=pikepdf.Name("/PARSubsetFont"),
+                Flags=4,
+                FontBBox=pikepdf.Array([value * scale for value in self.bbox]),
+                ItalicAngle=0,
+                Ascent=self.ascent * scale,
+                Descent=self.descent * scale,
+                CapHeight=self.ascent * scale,
+                StemV=80,
+            )
+        )
+        if is_cff:
+            descriptor.FontFile3 = font_file
+        else:
+            descriptor.FontFile2 = font_file
+        widths: list[object] = []
+        for char in sorted(self.characters):
+            gid = self.glyph_id(char)
+            widths.extend([gid, pikepdf.Array([self.width_1000(gid, char)])])
+        cid_font = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name("/Font"),
+                Subtype=pikepdf.Name("/CIDFontType0" if is_cff else "/CIDFontType2"),
+                BaseFont=pikepdf.Name("/PARSubsetFont"),
+                CIDSystemInfo=pikepdf.Dictionary(
+                    Registry=pikepdf.String("Adobe"),
+                    Ordering=pikepdf.String("Identity"),
+                    Supplement=0,
+                ),
+                FontDescriptor=descriptor,
+                DW=1000,
+                W=pikepdf.Array(widths),
+            )
+        )
+        to_unicode = pdf.make_stream(self.to_unicode_cmap())
+        return pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name("/Font"),
+                Subtype=pikepdf.Name("/Type0"),
+                BaseFont=pikepdf.Name("/PARSubsetFont"),
+                Encoding=pikepdf.Name("/Identity-H"),
+                DescendantFonts=pikepdf.Array([cid_font]),
+                ToUnicode=to_unicode,
+            )
+        )
+
+
+class PdfDocument:
+    """PDF表示・注釈読み書きを担当するPDFコア。UI状態は持たない。"""
+
+    def __init__(self, path: Path, config: Config):
+        self.path = path
+        self.config = config
+        self.backup_path = create_backup(path, config)
+        self.doc = fitz.open(path)
+        if self.doc.needs_pass:
+            raise ValueError("パスワード保護PDFは初期版の対象外です")
+        self.annotations: list[Annotation] = self._load_annotations()
+        self.font_resolver = FontResolver()
+        self.font_warning: str | None = None
+
+    def close(self) -> None:
+        self.doc.close()
+
+    @property
+    def page_count(self) -> int:
+        return self.doc.page_count
+
+    def page_info(self, index: int) -> PageInfo:
+        page = self.doc[index]
+        rect = page.rect
+        return PageInfo(index=index, width_pt=rect.width, height_pt=rect.height, rotation=page.rotation)
+
+    def render_page_png(self, index: int, zoom: float) -> bytes:
+        page = self.doc[index]
+        dpi = float(self.config.get("viewer.render_dpi", 144))
+        matrix = fitz.Matrix(dpi / 72 * zoom, dpi / 72 * zoom)
+        pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+        return pixmap.tobytes("png")
+
+    def _custom_metadata(self) -> dict[int, dict]:
+        metadata: dict[int, dict] = {}
+        try:
+            with pikepdf.open(self.path) as pdf:
+                for page in pdf.pages:
+                    annots = page.get("/Annots", [])
+                    for annot in annots:
+                        raw = annot.get("/PARData")
+                        if raw is not None:
+                            try:
+                                metadata[annot.objgen[0]] = json.loads(str(raw))
+                            except Exception:
+                                pass
+        except Exception:
+            pass
+        return metadata
+
+    def _load_annotations(self) -> list[Annotation]:
+        metadata = self._custom_metadata()
+        result: list[Annotation] = []
+        type_map = {
+            "FreeText": "textbox",
+            "Square": "rectangle",
+            "Circle": "ellipse",
+            "Line": "line",
+            "Polygon": "polygon",
+            "PolyLine": "polygon",
+        }
+        for page_index, page in enumerate(self.doc):
+            for annot in page.annots() or []:
+                xref = annot.xref
+                if xref in metadata:
+                    data = metadata[xref]
+                    annotation = Annotation.from_dict(data)
+                    annotation.source_xref = xref
+                    annotation.dirty = False
+                    result.append(annotation)
+                    continue
+                subtype = annot.type[1]
+                if subtype not in type_map:
+                    continue
+                rect = annot.rect
+                colors = annot.colors or {}
+                stroke = colors.get("stroke") or [0, 0, 1]
+                fill = colors.get("fill") or []
+                border = annot.border or {}
+                dashes = border.get("dashes")
+                annotation = Annotation(
+                    page_index=page_index,
+                    rect=Rect(rect.x0, rect.y0, rect.width, rect.height),
+                    kind=type_map[subtype],
+                    text=(annot.info or {}).get("content", ""),
+                    font_family=str(self.config.get("annotation.font_family")),
+                    font_size_pt=float(self.config.get("annotation.font_size_pt")),
+                    background_color=rgb_to_hex(fill) if fill else "#FFFFFF",
+                    background_transparent=not bool(fill),
+                    border_color=rgb_to_hex(stroke),
+                    border_width_pt=float(border.get("width") or 1),
+                    border_style="dashed" if dashes else "solid",
+                    source_xref=xref,
+                    dirty=False,
+                )
+                if subtype == "FreeText" and not fill:
+                    annotation.kind = "text"
+                    annotation.background_transparent = True
+                result.append(annotation)
+        return result
+
+    def save(self, destination: Path | None = None) -> Path:
+        destination = destination or self.path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            suffix=".pdf", dir=destination.parent, delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            self._write_pdf(tmp_path)
+            os.replace(tmp_path, destination)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        if destination == self.path:
+            # 保存後の状態を読み直し、source_xrefを更新する。
+            self.doc.close()
+            self.doc = fitz.open(self.path)
+            self.annotations = self._load_annotations()
+        else:
+            for annotation in self.annotations:
+                annotation.dirty = False
+        return destination
+
+    def _write_pdf(self, output_path: Path) -> None:
+        dirty = [a for a in self.annotations if a.dirty and not a.deleted]
+        removed_xrefs = {
+            a.source_xref
+            for a in self.annotations
+            if a.source_xref and (a.deleted or a.dirty)
+        }
+        characters: set[str] = set()
+        for annotation in dirty:
+            if annotation.kind in {"text", "textbox"}:
+                characters.update(annotation.text)
+                characters.update("\n ")
+        embedded_font: EmbeddedFont | None = None
+        font_object: pikepdf.Object | None = None
+        self.font_warning = None
+        with pikepdf.open(self.path) as pdf:
+            if characters:
+                family = str(self.config.get("annotation.font_family", "MS Pゴシック"))
+                fallbacks = list(self.config.get("annotation.fallback_font_families", []))
+                font_path, resolved_family = self.font_resolver.resolve(family, fallbacks)
+                if font_path and resolved_family:
+                    if resolved_family != family:
+                        self.font_warning = (
+                            f"既定フォント「{family}」が見つからないため、"
+                            f"「{resolved_family}」で保存しました"
+                        )
+                    embedded_font = EmbeddedFont(font_path, resolved_family, characters)
+                    font_object = embedded_font.pdf_font_object(pdf)
+                else:
+                    self.font_warning = "日本語フォントが見つからないため、非埋め込みフォントで保存しました"
+                    font_object = pdf.make_indirect(
+                        pikepdf.Dictionary(
+                            Type=pikepdf.Name("/Font"),
+                            Subtype=pikepdf.Name("/Type0"),
+                            BaseFont=pikepdf.Name("/HeiseiKakuGo-W5"),
+                            Encoding=pikepdf.Name("/UniJIS-UCS2-H"),
+                            DescendantFonts=pikepdf.Array(
+                                [
+                                    pikepdf.Dictionary(
+                                        Type=pikepdf.Name("/Font"),
+                                        Subtype=pikepdf.Name("/CIDFontType0"),
+                                        BaseFont=pikepdf.Name("/HeiseiKakuGo-W5"),
+                                        CIDSystemInfo=pikepdf.Dictionary(
+                                            Registry=pikepdf.String("Adobe"),
+                                            Ordering=pikepdf.String("Japan1"),
+                                            Supplement=5,
+                                        ),
+                                    )
+                                ]
+                            ),
+                        )
+                    )
+            for page_index, page in enumerate(pdf.pages):
+                existing = list(page.get("/Annots", []))
+                kept = [annot for annot in existing if annot.objgen[0] not in removed_xrefs]
+                for annotation in dirty:
+                    if annotation.page_index != page_index:
+                        continue
+                    kept.append(
+                        self._annotation_object(
+                            pdf, page, annotation, embedded_font, font_object
+                        )
+                    )
+                if kept:
+                    page.Annots = pdf.make_indirect(pikepdf.Array(kept))
+                elif "/Annots" in page:
+                    del page.Annots
+            pdf.save(output_path)
+
+    def _pdf_rect(self, page: pikepdf.Page, bounds: Rect) -> pikepdf.Array:
+        cropbox = [float(value) for value in page.CropBox] if "/CropBox" in page else [
+            float(value) for value in page.MediaBox
+        ]
+        return pikepdf.Array(
+            [
+                cropbox[0] + bounds.x,
+                cropbox[3] - bounds.y2,
+                cropbox[0] + bounds.x2,
+                cropbox[3] - bounds.y,
+            ]
+        )
+
+    def _annotation_object(
+        self,
+        pdf: pikepdf.Pdf,
+        page: pikepdf.Page,
+        annotation: Annotation,
+        embedded_font: EmbeddedFont | None,
+        font_object: pikepdf.Object | None,
+    ) -> pikepdf.Object:
+        bounds = annotation_bounds(annotation)
+        subtype = {
+            "text": "/FreeText",
+            "textbox": "/FreeText",
+            "rectangle": "/Square",
+            "ellipse": "/Circle",
+            "line": "/Line",
+            "polygon": "/Polygon",
+        }.get(annotation.kind, "/FreeText")
+        appearance = self._appearance_stream(
+            pdf, annotation, bounds, embedded_font, font_object
+        )
+        text_rgb = hex_to_rgb(annotation.text_color)
+        da = (
+            f"/F0 {annotation.font_size_pt:g} Tf "
+            f"{text_rgb[0]:g} {text_rgb[1]:g} {text_rgb[2]:g} rg"
+        )
+        border_style = annotation.border_style
+        dash_array: list[float] = []
+        if border_style == "dashed":
+            dash_array = list(self.config.get("annotation.dash_pattern_pt", [4, 2]))
+        elif border_style == "dotted":
+            dash_array = list(self.config.get("annotation.dot_pattern_pt", [0.5, 2]))
+        dictionary = pikepdf.Dictionary(
+            Type=pikepdf.Name("/Annot"),
+            Subtype=pikepdf.Name(subtype),
+            Rect=self._pdf_rect(page, bounds),
+            Contents=pikepdf.String(annotation.text),
+            DA=pikepdf.String(pdf_number_text(da)),
+            F=4,
+            NM=pikepdf.String(annotation.id),
+            AP=pikepdf.Dictionary(N=appearance),
+            PARData=pikepdf.String(json.dumps(annotation.to_dict(), ensure_ascii=False)),
+        )
+        if border_style != "none" and annotation.border_width_pt > 0:
+            dictionary.C = pikepdf.Array(hex_to_rgb(annotation.border_color))
+            dictionary.BS = pikepdf.Dictionary(
+                W=annotation.border_width_pt,
+                S=pikepdf.Name("/D" if dash_array else "/S"),
+                D=pikepdf.Array(dash_array),
+            )
+        if not annotation.background_transparent:
+            dictionary.IC = pikepdf.Array(hex_to_rgb(annotation.background_color))
+        if annotation.kind == "line" and len(annotation.points) >= 2:
+            cropbox = [float(value) for value in page.CropBox] if "/CropBox" in page else [
+                float(value) for value in page.MediaBox
+            ]
+            points = annotation.points[:2]
+            dictionary.L = pikepdf.Array(
+                [
+                    cropbox[0] + points[0][0],
+                    cropbox[3] - points[0][1],
+                    cropbox[0] + points[1][0],
+                    cropbox[3] - points[1][1],
+                ]
+            )
+        if annotation.kind == "polygon" and annotation.points:
+            cropbox = [float(value) for value in page.CropBox] if "/CropBox" in page else [
+                float(value) for value in page.MediaBox
+            ]
+            vertices: list[float] = []
+            for x, y in annotation.points:
+                vertices.extend([cropbox[0] + x, cropbox[3] - y])
+            dictionary.Vertices = pikepdf.Array(vertices)
+        return pdf.make_indirect(dictionary)
+
+    def _appearance_stream(
+        self,
+        pdf: pikepdf.Pdf,
+        annotation: Annotation,
+        bounds: Rect,
+        embedded_font: EmbeddedFont | None,
+        font_object: pikepdf.Object | None,
+    ) -> pikepdf.Object:
+        width, height = bounds.width, bounds.height
+        rect = annotation.rect
+        center_x, center_y = width / 2, height / 2
+        angle = math.radians(-annotation.angle_degrees)
+        cos_a, sin_a = math.cos(angle), math.sin(angle)
+        # 中心を原点へ移し、回転して、注釈矩形の左下を原点に戻す。
+        e = center_x - (rect.width / 2 * cos_a - rect.height / 2 * sin_a)
+        f = center_y - (rect.width / 2 * sin_a + rect.height / 2 * cos_a)
+        commands: list[str] = ["q", f"{cos_a:g} {sin_a:g} {-sin_a:g} {cos_a:g} {e:g} {f:g} cm"]
+        border_rgb = hex_to_rgb(annotation.border_color)
+        background_rgb = hex_to_rgb(annotation.background_color)
+        text_rgb = hex_to_rgb(annotation.text_color)
+        dash = ""
+        if annotation.border_style == "dashed":
+            pattern = " ".join(str(v) for v in self.config.get("annotation.dash_pattern_pt", [4, 2]))
+            dash = f"[{pattern}] 0 d"
+        elif annotation.border_style == "dotted":
+            pattern = " ".join(str(v) for v in self.config.get("annotation.dot_pattern_pt", [0.5, 2]))
+            dash = f"[{pattern}] 0 d"
+        if dash:
+            commands.append(dash)
+        commands.append(f"{annotation.border_width_pt:g} w")
+        if annotation.kind in {"text", "textbox", "rectangle"}:
+            path = f"0 0 {rect.width:g} {rect.height:g} re"
+        elif annotation.kind == "ellipse":
+            rx, ry = rect.width / 2, rect.height / 2
+            kappa = 0.5522847498
+            path = (
+                f"{rx:g} 0 m "
+                f"{rx + kappa * rx:g} 0 {2 * rx:g} {ry - kappa * ry:g} {2 * rx:g} {ry:g} c "
+                f"{2 * rx:g} {ry + kappa * ry:g} {rx + kappa * rx:g} {2 * ry:g} {rx:g} {2 * ry:g} c "
+                f"{rx - kappa * rx:g} {2 * ry:g} 0 {ry + kappa * ry:g} 0 {ry:g} c "
+                f"0 {ry - kappa * ry:g} {rx - kappa * rx:g} 0 {rx:g} 0 c h"
+            )
+        elif annotation.kind in {"line", "polygon"} and annotation.points:
+            local_points = [(x - rect.x, rect.y2 - y) for x, y in annotation.points]
+            path = f"{local_points[0][0]:g} {local_points[0][1]:g} m " + " ".join(
+                f"{x:g} {y:g} l" for x, y in local_points[1:]
+            )
+            if annotation.kind == "polygon":
+                path += " h"
+        else:
+            path = f"0 0 {rect.width:g} {rect.height:g} re"
+
+        paint = "S"
+        if not annotation.background_transparent and annotation.kind != "line":
+            commands.append(
+                f"{background_rgb[0]:g} {background_rgb[1]:g} {background_rgb[2]:g} rg"
+            )
+            paint = "B" if annotation.border_style != "none" else "f"
+        if annotation.border_style != "none":
+            commands.append(f"{border_rgb[0]:g} {border_rgb[1]:g} {border_rgb[2]:g} RG")
+        if annotation.kind != "text" or annotation.border_style != "none" or not annotation.background_transparent:
+            commands.append(f"{path} {paint}")
+
+        if annotation.kind in {"text", "textbox"} and annotation.text:
+            padding = float(self.config.get("annotation.text_padding_pt", 4))
+            line_height = annotation.font_size_pt * float(
+                self.config.get("annotation.line_height_ratio", 1.25)
+            )
+            commands.append("BT")
+            commands.append(f"/F0 {annotation.font_size_pt:g} Tf")
+            commands.append(f"{text_rgb[0]:g} {text_rgb[1]:g} {text_rgb[2]:g} rg")
+            lines = annotation.text.splitlines() or [""]
+            for index, line in enumerate(lines):
+                baseline = rect.height - padding - annotation.font_size_pt - index * line_height
+                commands.append(f"1 0 0 1 {padding:g} {baseline:g} Tm")
+                if embedded_font:
+                    encoded = embedded_font.encode(line)
+                else:
+                    encoded = line.encode("utf-16-be").hex().upper()
+                commands.append(f"<{encoded}> Tj")
+            commands.append("ET")
+        commands.append("Q")
+        stream = pdf.make_stream(pdf_number_text("\n".join(commands)).encode("ascii"))
+        stream.Type = pikepdf.Name("/XObject")
+        stream.Subtype = pikepdf.Name("/Form")
+        stream.BBox = pikepdf.Array([0, 0, width, height])
+        stream.Matrix = pikepdf.Array([1, 0, 0, 1, 0, 0])
+        if font_object is not None:
+            stream.Resources = pikepdf.Dictionary(
+                Font=pikepdf.Dictionary(F0=font_object)
+            )
+        return stream

@@ -1,0 +1,175 @@
+# PDF注釈リーダー 既定設定
+# 初期段階では全項目を開放して記述する。
+# 表示区分: basic=基本 / advanced=詳細 / internal=内部
+# 後日、設定画面では advanced と internal を隠せるようにする。
+# ユーザー設定は user.toml に上書き分だけを書く。
+
+[meta]
+# basic: 設定スキーマの版。移行処理に使う。
+schema_version = 1
+
+[app]
+# basic: 画面言語。
+language = "ja"
+# advanced: 起動時に前回のファイルを開くか。
+restore_last_file = false
+# internal: ログの詳しさ。debug / info / warning / error。
+log_level = "info"
+
+[files]
+# basic: ファイルを開いた瞬間に、同じ場所へ .bak を作るか。
+backup_on_open = true
+# advanced: 既存の .bak を上書きするか。false の場合は既存を残す。
+backup_overwrite_existing = true
+# advanced: バックアップ拡張子。
+backup_suffix = ".bak"
+# advanced: 保存時に一時ファイルへ書いてから置き換えるか。
+atomic_save = true
+
+[viewer]
+# basic: 初期ズーム率。1.0 = 100%。
+initial_zoom = 1.0
+# basic: ズーム下限・上限。
+min_zoom = 0.1
+max_zoom = 8.0
+# advanced: ズーム操作1回あたりの倍率。
+zoom_step = 1.2
+# advanced: ページ描画解像度。72 = 72dpi相当。
+render_dpi = 144
+# advanced: ページ周囲の余白（画面ピクセル）。
+page_margin_px = 24
+
+[annotation]
+# basic: 既定フォント。Windowsでは MS Pゴシックを使う。
+font_family = "MS Pゴシック"
+# advanced: 既定フォントがない環境で使う代替フォント候補。
+fallback_font_families = ["MS PGothic", "Yu Gothic", "Hiragino Sans", "Noto Sans CJK JP", "Noto Sans JP"]
+# basic: 既定文字サイズ（pt）。
+font_size_pt = 12.0
+# basic: 既定文字色（#RRGGBB）。
+text_color = "#000000"
+# basic: テキストボックスの既定背景色。
+background_color = "#FFFFCC"
+# basic: 背景を透明にするか。
+background_transparent = false
+# basic: 既定枠線色。
+border_color = "#0000FF"
+# basic: 既定枠線太さ（pt）。
+border_width_pt = 1.0
+# basic: 既定枠線種類。none / solid / dashed / dotted。
+border_style = "solid"
+# advanced: 破線パターン（pt）。
+dash_pattern_pt = [4.0, 2.0]
+# advanced: 点線パターン（pt）。
+dot_pattern_pt = [0.5, 2.0]
+# advanced: テキスト内側余白（pt）。
+text_padding_pt = 4.0
+# advanced: 行高倍率。
+line_height_ratio = 1.25
+# advanced: 文字フィットで幅も合わせるか。false は高さだけ。
+fit_width = true
+# advanced: 文字フィットで高さを合わせるか。
+fit_height = true
+# advanced: 新規注釈の初期幅・高さ（pt）。
+new_width_pt = 180.0
+new_height_pt = 48.0
+# advanced: 複製時のずらし量（pt）。
+duplicate_offset_pt = 12.0
+
+[interaction]
+# basic: 矢印キー1回の移動量（pt）。
+nudge_pt = 1.0
+# basic: Shift+矢印キー1回の移動量（pt）。
+nudge_large_pt = 10.0
+# advanced: Ctrl+矢印キー1回の形状変更量（pt）。
+resize_step_pt = 1.0
+# advanced: Ctrl+Shift+矢印キー1回の形状変更量（pt）。
+resize_large_step_pt = 10.0
+# advanced: クリック判定の許容範囲（画面ピクセル）。
+hit_tolerance_px = 6
+# advanced: ハンドルの大きさ（画面ピクセル）。
+handle_size_px = 9
+# advanced: Window選択の矩形色。
+window_selection_color = "#2563EB"
+# advanced: Crossing選択の矩形色。
+crossing_selection_color = "#16A34A"
+# advanced: スナップ許容範囲（pt）。
+snap_tolerance_pt = 3.0
+
+[rotation]
+# basic: 回転軸。対象注釈の中心に固定する。
+pivot = "center"
+# basic: 通常時の角度刻み（度）。0 は自由角度。
+snap_degrees = 0.0
+# basic: Shift押下時の角度刻み（度）。
+shift_snap_degrees = 15.0
+# basic: 回転中に角度を表示するか。
+show_angle = true
+# advanced: 角度表示の小数桁数。
+angle_decimal_places = 1
+
+[ocr]
+# basic: OCR言語。jpn / jpn_vert / eng など。
+languages = ["jpn", "eng"]
+# advanced: OCR用ページ画像化解像度。
+render_dpi = 300
+# advanced: OCR結果として採用する最低信頼度（0-100）。
+min_confidence = 40
+# advanced: 既存テキスト層があるページで警告するか。
+warn_existing_text_layer = true
+# advanced: OCR文字から注釈を出す既定方向。right / below / left / above。
+annotation_direction = "right"
+# advanced: OCR対象と注釈の間隔（pt）。
+annotation_gap_pt = 8.0
+
+[shape_detection]
+# basic: 二値化方式。auto / manual / adaptive / color_distance。
+threshold_mode = "auto"
+# basic: 手動二値化しきい値（0-255）。
+threshold = 180
+# advanced: 適応的しきい値のブロックサイズ。
+adaptive_block_size = 31
+# advanced: 適応的しきい値の補正値。
+adaptive_constant = 10
+# advanced: 色距離判定のしきい値。
+color_distance_threshold = 40.0
+# advanced: 検出対象の最小面積（pt^2）。
+min_area_pt2 = 20.0
+# advanced: 検出対象の最大面積（pt^2）。
+max_area_pt2 = 100000.0
+# advanced: 近い線を同じ部品として統合する距離（pt）。
+merge_distance_pt = 3.0
+# advanced: 囲み余白（pt）。
+margin_pt = 2.0
+# advanced: 輪郭単純化の許容誤差（pt）。
+simplify_tolerance_pt = 0.5
+# advanced: 検出用ページ画像化解像度。
+render_dpi = 300
+
+[layers]
+# basic: 初期レイヤー名。
+initial_layers = ["注釈", "図形", "OCR", "作業用"]
+# basic: 新規注釈を入れる既定レイヤー。
+default_layer = "注釈"
+# advanced: 非表示レイヤーの注釈を選択対象から外すか。
+exclude_hidden_from_selection = true
+# advanced: ロック中レイヤーの注釈を選択対象から外すか。
+exclude_locked_from_selection = true
+
+[export]
+# basic: 固定版書き出しで注釈を平坦化するか。
+flatten_annotations = true
+# advanced: 書き出しに含めるレイヤー。空配列は表示中レイヤー。
+include_layers = []
+# advanced: PDFへフォントをサブセット埋め込みするか。
+subset_fonts = true
+
+[keybindings]
+# advanced: 主要キー割り当て。将来の設定画面で編集可能にする。
+copy = "Ctrl+C"
+paste = "Ctrl+V"
+duplicate = "Ctrl+D"
+delete = "Delete"
+undo = "Ctrl+Z"
+redo = "Ctrl+Y"
+fit_text = "Alt+Z"

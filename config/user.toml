@@ -1,0 +1,8 @@
+# ユーザー設定
+# defaults.toml の項目を上書きしたい分だけ、ここに書く。
+# 例:
+# [annotation]
+# font_size_pt = 14.0
+#
+# [rotation]
+# shift_snap_degrees = 15.0

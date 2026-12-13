@@ -1,0 +1,1067 @@
+from __future__ import annotations
+
+import copy
+import math
+from pathlib import Path
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QColorDialog,
+    QCheckBox,
+    QComboBox,
+    QDockWidget,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .annotation_service import AnnotationService
+from .config import Config
+from .geometry import (
+    annotation_bounds,
+    align_group_center_to_line,
+    mirror_annotations_across_line,
+    move_group_center_to_point,
+    point_in_annotation,
+    point_symmetry_annotations,
+    rotate_point,
+    select_by_rectangle,
+    set_annotation_angle_about_center,
+    snap_angle,
+)
+from .history import History
+from .models import Annotation, Rect
+from .pdf_core import PdfDocument
+
+
+class Canvas(QWidget):
+    annotations_changed = Signal()
+    selection_changed = Signal()
+    status_changed = Signal(str)
+
+    def __init__(self, config: Config, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.config = config
+        self.service = AnnotationService(config)
+        self.history = History()
+        self.document: PdfDocument | None = None
+        self.page_index = 0
+        self.zoom = float(config.get("viewer.initial_zoom", 1.0))
+        self.selected_ids: set[str] = set()
+        self.edit_mode = "size"  # size / angle
+        self.pending_kind: str | None = None
+        self.transform_mode: str | None = None
+        self.transform_points: list[tuple[float, float]] = []
+        self.mirror_shape = True
+        self.reference_line: tuple[tuple[float, float], tuple[float, float]] | None = None
+        self.reference_point: tuple[float, float] | None = None
+        self.pending_reference_line: tuple[tuple[float, float], tuple[float, float]] | None = None
+        self.pending_reference_point: tuple[float, float] | None = None
+        self.clipboard: list[Annotation] = []
+        self._page_pixmap: QPixmap | None = None
+        self._drag: dict | None = None
+        self.setMinimumSize(700, 900)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+
+    @property
+    def margin(self) -> float:
+        return float(self.config.get("viewer.page_margin_px", 24))
+
+    def set_document(self, document: PdfDocument) -> None:
+        self.document = document
+        self.page_index = 0
+        self.selected_ids.clear()
+        self.history = History()
+        self.refresh_page()
+
+    def refresh_page(self) -> None:
+        self._page_pixmap = None
+        if self.document:
+            png = self.document.render_page_png(self.page_index, self.zoom)
+            image = QImage.fromData(png)
+            self._page_pixmap = QPixmap.fromImage(image)
+            info = self.document.page_info(self.page_index)
+            self.setMinimumSize(
+                int(info.width_pt * self.zoom + self.margin * 2),
+                int(info.height_pt * self.zoom + self.margin * 2),
+            )
+        self.update()
+        self.selection_changed.emit()
+
+    def current_annotations(self) -> list[Annotation]:
+        if not self.document:
+            return []
+        return [
+            annotation
+            for annotation in self.document.annotations
+            if annotation.page_index == self.page_index and not annotation.deleted
+        ]
+
+    def selected_annotations(self) -> list[Annotation]:
+        return [
+            annotation
+            for annotation in self.current_annotations()
+            if annotation.id in self.selected_ids
+        ]
+
+    def pdf_to_screen(self, x: float, y: float) -> QPointF:
+        return QPointF(self.margin + x * self.zoom, self.margin + y * self.zoom)
+
+    def screen_to_pdf(self, point: QPointF) -> tuple[float, float]:
+        return (
+            (point.x() - self.margin) / self.zoom,
+            (point.y() - self.margin) / self.zoom,
+        )
+
+    def begin_change(self) -> None:
+        if self.document:
+            self.history.push(self.document.annotations)
+
+    def mark_changed(self) -> None:
+        self.update()
+        self.annotations_changed.emit()
+        self.selection_changed.emit()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#E5E7EB"))
+        if not self.document or not self._page_pixmap:
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "PDFを開いてください")
+            return
+        info = self.document.page_info(self.page_index)
+        page_rect = QRectF(
+            self.margin,
+            self.margin,
+            info.width_pt * self.zoom,
+            info.height_pt * self.zoom,
+        )
+        painter.fillRect(page_rect, Qt.GlobalColor.white)
+        painter.drawPixmap(page_rect, self._page_pixmap, QRectF(self._page_pixmap.rect()))
+        painter.setPen(QPen(QColor("#9CA3AF"), 1))
+        painter.drawRect(page_rect)
+        for annotation in self.current_annotations():
+            self._draw_annotation(painter, annotation)
+        selected = self.selected_annotations()
+        if selected:
+            for annotation in selected:
+                self._draw_selection(painter, annotation)
+        if self.reference_line:
+            painter.save()
+            painter.setPen(QPen(QColor("#DC2626"), 1.5, Qt.PenStyle.DashLine))
+            painter.drawLine(
+                self.pdf_to_screen(*self.reference_line[0]),
+                self.pdf_to_screen(*self.reference_line[1]),
+            )
+            painter.restore()
+        if self.reference_point:
+            painter.save()
+            point = self.pdf_to_screen(*self.reference_point)
+            painter.setPen(QPen(QColor("#DC2626"), 1.5))
+            painter.drawLine(point + QPointF(-8, 0), point + QPointF(8, 0))
+            painter.drawLine(point + QPointF(0, -8), point + QPointF(0, 8))
+            painter.restore()
+        if self._drag and self._drag.get("type") == "transform_line":
+            painter.save()
+            painter.setPen(QPen(QColor("#DC2626"), 2, Qt.PenStyle.DashLine))
+            painter.drawLine(self._drag["start_screen"], self._drag["current_screen"])
+            painter.setBrush(QColor("#DC2626"))
+            painter.drawEllipse(self._drag["start_screen"], 3.5, 3.5)
+            painter.drawEllipse(self._drag["current_screen"], 3.5, 3.5)
+            painter.restore()
+        if self._drag and self._drag.get("type") == "rectangle":
+            start = self._drag["start_screen"]
+            current = self._drag["current_screen"]
+            crossing = current.x() < start.x()
+            color = QColor(
+                str(
+                    self.config.get(
+                        "interaction.crossing_selection_color"
+                        if crossing
+                        else "interaction.window_selection_color"
+                    )
+                )
+            )
+            pen = QPen(color, 1.5)
+            if crossing:
+                pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(QColor(color.red(), color.green(), color.blue(), 35))
+            painter.drawRect(QRectF(start, current).normalized())
+            label = "Crossing" if crossing else "Window"
+            painter.drawText(current + QPointF(8, -8), label)
+
+    def _draw_annotation(self, painter: QPainter, annotation: Annotation) -> None:
+        rect = annotation.rect
+        center = self.pdf_to_screen(*rect.center)
+        painter.save()
+        painter.translate(center)
+        painter.rotate(annotation.angle_degrees)
+        painter.scale(self.zoom, self.zoom)
+        local = QRectF(-rect.width / 2, -rect.height / 2, rect.width, rect.height)
+        pen = QPen(QColor(annotation.border_color), annotation.border_width_pt)
+        if annotation.border_style == "dashed":
+            pen.setDashPattern([float(v) for v in self.config.get("annotation.dash_pattern_pt", [4, 2])])
+        elif annotation.border_style == "dotted":
+            pen.setDashPattern([float(v) for v in self.config.get("annotation.dot_pattern_pt", [0.5, 2])])
+        if annotation.border_style == "none":
+            pen.setStyle(Qt.PenStyle.NoPen)
+        painter.setPen(pen)
+        if annotation.background_transparent:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        else:
+            painter.setBrush(QColor(annotation.background_color))
+        if annotation.kind == "ellipse":
+            painter.drawEllipse(local)
+        elif annotation.kind in {"line", "polygon"} and annotation.points:
+            points = [
+                QPointF(x - rect.center[0], y - rect.center[1])
+                for x, y in annotation.points
+            ]
+            if annotation.kind == "polygon":
+                painter.drawPolygon(points)
+            else:
+                painter.drawPolyline(points)
+        elif annotation.kind != "text" or annotation.border_style != "none" or not annotation.background_transparent:
+            painter.drawRect(local)
+        if annotation.kind in {"text", "textbox"}:
+            font = QFont(annotation.font_family)
+            font.setPointSizeF(annotation.font_size_pt)
+            painter.setFont(font)
+            painter.setPen(QColor(annotation.text_color))
+            padding = float(self.config.get("annotation.text_padding_pt", 4))
+            text_rect = local.adjusted(padding, padding, -padding, -padding)
+            painter.drawText(
+                text_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                annotation.text,
+            )
+        painter.restore()
+
+    def _handle_points(self, annotation: Annotation) -> dict[str, QPointF]:
+        rect = annotation.rect
+        local_points = {
+            "nw": (rect.x, rect.y),
+            "n": (rect.center[0], rect.y),
+            "ne": (rect.x2, rect.y),
+            "e": (rect.x2, rect.center[1]),
+            "se": (rect.x2, rect.y2),
+            "s": (rect.center[0], rect.y2),
+            "sw": (rect.x, rect.y2),
+            "w": (rect.x, rect.center[1]),
+        }
+        result = {}
+        for name, point in local_points.items():
+            rotated = rotate_point(point, rect.center, annotation.angle_degrees)
+            result[name] = self.pdf_to_screen(*rotated)
+        return result
+
+    def _draw_selection(self, painter: QPainter, annotation: Annotation) -> None:
+        bounds = annotation_bounds(annotation)
+        top_left = self.pdf_to_screen(bounds.x, bounds.y)
+        bottom_right = self.pdf_to_screen(bounds.x2, bounds.y2)
+        painter.save()
+        painter.setPen(QPen(QColor("#2563EB"), 1.2, Qt.PenStyle.DashLine))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRectF(top_left, bottom_right))
+        handles = self._handle_points(annotation)
+        size = float(self.config.get("interaction.handle_size_px", 9))
+        painter.setPen(QPen(QColor("#1D4ED8"), 1.2))
+        painter.setBrush(QColor("#FFFFFF"))
+        for point in handles.values():
+            if self.edit_mode == "angle":
+                painter.drawEllipse(point, size / 2, size / 2)
+            else:
+                painter.drawRect(
+                    QRectF(point.x() - size / 2, point.y() - size / 2, size, size)
+                )
+        if self.edit_mode == "angle":
+            center = self.pdf_to_screen(*annotation.rect.center)
+            painter.setBrush(QColor("#2563EB"))
+            painter.drawEllipse(center, 3.5, 3.5)
+            if self.config.get("rotation.show_angle", True):
+                decimals = int(self.config.get("rotation.angle_decimal_places", 1))
+                painter.setPen(QColor("#1E3A8A"))
+                painter.drawText(
+                    center + QPointF(10, -10),
+                    f"{annotation.angle_degrees:.{decimals}f}°",
+                )
+        painter.restore()
+
+    def _hit_handle(self, point: QPointF) -> tuple[Annotation, str] | None:
+        selected = self.selected_annotations()
+        if len(selected) != 1:
+            return None
+        annotation = selected[0]
+        tolerance = float(self.config.get("interaction.handle_size_px", 9))
+        for name, handle in self._handle_points(annotation).items():
+            if (point - handle).manhattanLength() <= tolerance:
+                return annotation, name
+        return None
+
+    def _hit_annotation(self, pdf_point: tuple[float, float]) -> Annotation | None:
+        tolerance = float(self.config.get("interaction.hit_tolerance_px", 6)) / self.zoom
+        for annotation in reversed(self.current_annotations()):
+            if point_in_annotation(annotation, pdf_point[0], pdf_point[1], tolerance):
+                return annotation
+        return None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if not self.document or event.button() != Qt.MouseButton.LeftButton:
+            return
+        self.setFocus()
+        screen_point = event.position()
+        pdf_point = self.screen_to_pdf(screen_point)
+        modifiers = event.modifiers()
+        if self.pending_kind:
+            self._drag = {
+                "type": "create",
+                "kind": self.pending_kind,
+                "start_pdf": pdf_point,
+                "current_pdf": pdf_point,
+                "start_screen": screen_point,
+                "current_screen": screen_point,
+            }
+            return
+        if self.transform_mode:
+            if self.transform_mode in {"mirror_line", "align_to_line"}:
+                # 基準線コマンドは、矩形選択のようにドラッグして線を引く。
+                self._drag = {
+                    "type": "transform_line",
+                    "mode": self.transform_mode,
+                    "start_pdf": pdf_point,
+                    "current_pdf": pdf_point,
+                    "start_screen": screen_point,
+                    "current_screen": screen_point,
+                }
+                self.status_changed.emit("ドラッグして基準線を引いてください")
+                self.update()
+                return
+            if self.transform_mode in {"point_symmetry", "move_to_point"}:
+                # 作成しただけでは実行せず、Enter押下まで置き直し可能にする。
+                self.reference_point = pdf_point
+                self.pending_reference_point = pdf_point
+                self.status_changed.emit("基準点を作成しました。Enterで実行、クリックで置き直し、Escで中止")
+                self.update()
+                return
+        handle = self._hit_handle(screen_point)
+        if handle:
+            annotation, handle_name = handle
+            self.begin_change()
+            self._drag = {
+                "type": "angle" if self.edit_mode == "angle" else "resize",
+                "annotation": annotation,
+                "handle": handle_name,
+                "start_pdf": pdf_point,
+                "original": copy.deepcopy(annotation),
+                "start_angle": math.degrees(
+                    math.atan2(
+                        pdf_point[1] - annotation.rect.center[1],
+                        pdf_point[0] - annotation.rect.center[0],
+                    )
+                ),
+                "moved": False,
+            }
+            return
+        annotation = self._hit_annotation(pdf_point)
+        was_selected = bool(annotation and annotation.id in self.selected_ids)
+        if annotation:
+            if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                if annotation.id in self.selected_ids:
+                    self.selected_ids.remove(annotation.id)
+                else:
+                    self.selected_ids.add(annotation.id)
+            elif annotation.id not in self.selected_ids:
+                self.selected_ids = {annotation.id}
+                self.edit_mode = "size"
+            self.begin_change()
+            originals = {
+                item.id: copy.deepcopy(item) for item in self.selected_annotations()
+            }
+            self._drag = {
+                "type": "move",
+                "start_pdf": pdf_point,
+                "current_pdf": pdf_point,
+                "annotation": annotation,
+                "originals": originals,
+                "was_selected": was_selected,
+                "copied": False,
+                "moved": False,
+            }
+        else:
+            if not (modifiers & Qt.KeyboardModifier.ShiftModifier):
+                self.selected_ids.clear()
+            self._drag = {
+                "type": "rectangle",
+                "start_pdf": pdf_point,
+                "current_pdf": pdf_point,
+                "start_screen": screen_point,
+                "current_screen": screen_point,
+                "additive": bool(modifiers & Qt.KeyboardModifier.ShiftModifier),
+                "subtractive": bool(modifiers & Qt.KeyboardModifier.AltModifier),
+                "base_selection": set(self.selected_ids),
+            }
+        self.update()
+        self.selection_changed.emit()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if not self._drag or not self.document:
+            return
+        screen_point = event.position()
+        pdf_point = self.screen_to_pdf(screen_point)
+        modifiers = event.modifiers()
+        drag = self._drag
+        drag["current_screen"] = screen_point
+        drag["current_pdf"] = pdf_point
+        if drag["type"] == "transform_line":
+            line_a = drag["start_pdf"]
+            line_b = drag["current_pdf"]
+            length = math.hypot(line_b[0] - line_a[0], line_b[1] - line_a[1])
+            if length < 1:
+                self.status_changed.emit("基準線が短すぎます。ドラッグして引き直してください")
+                self.update()
+                return
+            # 作成しただけでは実行せず、Enter押下まで引き直し可能にする。
+            self.reference_line = (line_a, line_b)
+            self.pending_reference_line = (line_a, line_b)
+            self.status_changed.emit("基準線を作成しました。Enterで実行、ドラッグで引き直し、Escで中止")
+            self.update()
+            return
+        if drag["type"] == "create":
+            start = drag["start_pdf"]
+            current = drag["current_pdf"]
+            width = abs(current[0] - start[0])
+            height = abs(current[1] - start[1])
+            if width < 5:
+                width = float(self.config.get("annotation.new_width_pt", 180))
+            if height < 5:
+                height = float(self.config.get("annotation.new_height_pt", 48))
+            rect = Rect(min(start[0], current[0]), min(start[1], current[1]), width, height)
+            text = ""
+            if drag["kind"] in {"text", "textbox"}:
+                text, ok = QInputDialog.getMultiLineText(self, "注釈テキスト", "テキスト", "")
+                if not ok:
+                    self.pending_kind = None
+                    self.update()
+                    return
+            self.begin_change()
+            annotation = self.service.create(self.page_index, drag["kind"], rect, text)
+            self.document.annotations.append(annotation)
+            self.selected_ids = {annotation.id}
+            self.edit_mode = "size"
+            self.pending_kind = None
+            self.mark_changed()
+            return
+        if drag["type"] == "rectangle":
+            start = drag["start_pdf"]
+            current = drag["current_pdf"]
+            screen_distance = (drag["current_screen"] - drag["start_screen"]).manhattanLength()
+            if screen_distance < 4 and not drag["additive"] and not drag["subtractive"]:
+                # 空白クリックは矩形選択ではなく選択解除として扱う。
+                self.selected_ids.clear()
+                self.edit_mode = "size"
+                self.status_changed.emit("選択を解除しました")
+                self.mark_changed()
+                return
+            selection = Rect(
+                start[0], start[1], current[0] - start[0], current[1] - start[1]
+            )
+            crossing = current[0] < start[0]
+            found = {
+                annotation.id
+                for annotation in select_by_rectangle(
+                    self.current_annotations(), selection, crossing
+                )
+            }
+            if drag["subtractive"]:
+                self.selected_ids = drag["base_selection"] - found
+            elif drag["additive"]:
+                self.selected_ids = drag["base_selection"] | found
+            else:
+                self.selected_ids = found
+            self.edit_mode = "size"
+            self.status_changed.emit(
+                f"{'Crossing' if crossing else 'Window'}選択: {len(found)}件"
+            )
+        elif drag["type"] == "move" and not drag["moved"] and drag["was_selected"]:
+            self.edit_mode = "angle" if self.edit_mode == "size" else "size"
+            self.status_changed.emit(
+                "角度変更モード" if self.edit_mode == "angle" else "サイズ変更モード"
+            )
+            # クリックだけの場合は履歴を増やさない。
+            if self.history._undo:
+                self.history._undo.pop()
+        self.mark_changed()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if not self.document:
+            return
+        annotation = self._hit_annotation(self.screen_to_pdf(event.position()))
+        if annotation and annotation.kind in {"text", "textbox"}:
+            text, ok = QInputDialog.getMultiLineText(
+                self, "注釈テキスト", "テキスト", annotation.text
+            )
+            if ok:
+                self.begin_change()
+                annotation.text = text
+                annotation.dirty = True
+                self.selected_ids = {annotation.id}
+                self.mark_changed()
+
+    def start_mirror_line(self, mirror_shape: bool) -> None:
+        if not self.selected_annotations():
+            self.status_changed.emit("先に注釈を選択してください")
+            return
+        self.mirror_shape = mirror_shape
+        self.transform_mode = "mirror_line"
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocus()
+        self.transform_points.clear()
+        self.pending_reference_line = None
+        self.pending_reference_point = None
+        self.pending_reference_line = None
+        self.pending_reference_point = None
+        self.status_changed.emit("ドラッグして基準線を作成してください。Enterで実行")
+
+    def start_point_symmetry(self, mirror_shape: bool) -> None:
+        if not self.selected_annotations():
+            self.status_changed.emit("先に注釈を選択してください")
+            return
+        self.mirror_shape = mirror_shape
+        self.transform_mode = "point_symmetry"
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocus()
+        self.transform_points.clear()
+        self.pending_reference_line = None
+        self.pending_reference_point = None
+        self.status_changed.emit("クリックして基準点を作成してください。Enterで実行")
+
+    def _apply_mirror_line(
+        self, line_a: tuple[float, float], line_b: tuple[float, float]
+    ) -> None:
+        selected = self.selected_annotations()
+        if not selected:
+            return
+        self.begin_change()
+        mirror_annotations_across_line(selected, line_a, line_b, self.mirror_shape)
+        self.status_changed.emit(f"基準線ミラー移動: {len(selected)}件")
+        self.mark_changed()
+
+    def _apply_point_symmetry(self, center: tuple[float, float]) -> None:
+        selected = self.selected_annotations()
+        if not selected:
+            return
+        self.begin_change()
+        point_symmetry_annotations(selected, center, self.mirror_shape)
+        self.status_changed.emit(f"点対称移動: {len(selected)}件")
+        self.mark_changed()
+
+    def start_move_to_point(self) -> None:
+        if not self.selected_annotations():
+            self.status_changed.emit("先に注釈を選択してください")
+            return
+        self.transform_mode = "move_to_point"
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocus()
+        self.transform_points.clear()
+        self.pending_reference_line = None
+        self.pending_reference_point = None
+        self.status_changed.emit("クリックして移動先の基準点を作成してください。Enterで実行")
+
+    def start_align_to_line(self) -> None:
+        if not self.selected_annotations():
+            self.status_changed.emit("先に注釈を選択してください")
+            return
+        self.transform_mode = "align_to_line"
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocus()
+        self.transform_points.clear()
+        self.pending_reference_line = None
+        self.pending_reference_point = None
+        self.status_changed.emit("ドラッグして基準線を作成してください。Enterで実行")
+
+    def _apply_move_to_point(self, point: tuple[float, float]) -> None:
+        selected = self.selected_annotations()
+        if not selected:
+            return
+        self.begin_change()
+        move_group_center_to_point(selected, point)
+        self.status_changed.emit(f"基準点へ移動: {len(selected)}件")
+        self.mark_changed()
+
+    def _apply_align_to_line(
+        self, line_a: tuple[float, float], line_b: tuple[float, float]
+    ) -> None:
+        selected = self.selected_annotations()
+        if not selected:
+            return
+        self.begin_change()
+        align_group_center_to_line(selected, line_a, line_b)
+        self.status_changed.emit(f"基準線へ整列: {len(selected)}件")
+        self.mark_changed()
+
+    def fit_selected_text(self) -> None:
+        selected = [
+            annotation
+            for annotation in self.selected_annotations()
+            if annotation.kind in {"text", "textbox"}
+        ]
+        if not selected:
+            return
+        self.begin_change()
+        padding = float(self.config.get("annotation.text_padding_pt", 4))
+        for annotation in selected:
+            font = QFont(annotation.font_family)
+            font.setPointSizeF(annotation.font_size_pt)
+            metrics = QFontMetricsF(font)
+            lines = annotation.text.splitlines() or [""]
+            text_width = max(metrics.horizontalAdvance(line) for line in lines)
+            line_height = annotation.font_size_pt * float(
+                self.config.get("annotation.line_height_ratio", 1.25)
+            )
+            if self.config.get("annotation.fit_width", True):
+                annotation.rect.width = text_width + padding * 2 + annotation.border_width_pt * 2
+            if self.config.get("annotation.fit_height", True):
+                annotation.rect.height = (
+                    len(lines) * line_height + padding * 2 + annotation.border_width_pt * 2
+                )
+            annotation.dirty = True
+        self.mark_changed()
+
+    def duplicate_selected(self) -> None:
+        if not self.document or not self.selected_annotations():
+            return
+        self.begin_change()
+        offset = float(self.config.get("annotation.duplicate_offset_pt", 12))
+        clones = [annotation.clone(offset) for annotation in self.selected_annotations()]
+        self.document.annotations.extend(clones)
+        self.selected_ids = {clone.id for clone in clones}
+        self.mark_changed()
+
+    def delete_selected(self) -> None:
+        if not self.selected_annotations():
+            return
+        self.begin_change()
+        for annotation in self.selected_annotations():
+            annotation.deleted = True
+            annotation.dirty = True
+        self.selected_ids.clear()
+        self.mark_changed()
+
+    def undo(self) -> None:
+        if not self.document:
+            return
+        restored = self.history.undo(self.document.annotations)
+        if restored is not None:
+            self.document.annotations = restored
+            self.selected_ids.intersection_update(
+                {annotation.id for annotation in self.current_annotations()}
+            )
+            self.mark_changed()
+
+    def redo(self) -> None:
+        if not self.document:
+            return
+        restored = self.history.redo(self.document.annotations)
+        if restored is not None:
+            self.document.annotations = restored
+            self.mark_changed()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            if self.transform_mode or self.pending_kind:
+                self.transform_mode = None
+                self.transform_points.clear()
+                self.pending_reference_line = None
+                self.pending_reference_point = None
+                self.pending_kind = None
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.status_changed.emit("コマンドを中止しました")
+            elif self.selected_ids:
+                self.selected_ids.clear()
+                self.edit_mode = "size"
+                self.status_changed.emit("選択を解除しました")
+                self.mark_changed()
+            self.update()
+            return
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and self.transform_mode:
+            mode = self.transform_mode
+            if mode in {"mirror_line", "align_to_line"} and self.pending_reference_line:
+                line_a, line_b = self.pending_reference_line
+                self.transform_mode = None
+                self.pending_reference_line = None
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                if mode == "mirror_line":
+                    self._apply_mirror_line(line_a, line_b)
+                else:
+                    self._apply_align_to_line(line_a, line_b)
+                return
+            if mode in {"point_symmetry", "move_to_point"} and self.pending_reference_point:
+                point = self.pending_reference_point
+                self.transform_mode = None
+                self.pending_reference_point = None
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                if mode == "point_symmetry":
+                    self._apply_point_symmetry(point)
+                else:
+                    self._apply_move_to_point(point)
+                return
+            self.status_changed.emit("先に基準線または基準点を作成してください")
+            return
+        selected = self.selected_annotations()
+        modifiers = event.modifiers()
+        key = event.key()
+        if key == Qt.Key.Key_Delete:
+            self.delete_selected()
+            return
+        if modifiers & Qt.KeyboardModifier.ControlModifier and key == Qt.Key.Key_C:
+            self.clipboard = [copy.deepcopy(annotation) for annotation in selected]
+            return
+        if modifiers & Qt.KeyboardModifier.ControlModifier and key == Qt.Key.Key_V:
+            if self.document and self.clipboard:
+                self.begin_change()
+                offset = float(self.config.get("annotation.duplicate_offset_pt", 12))
+                clones = []
+                for annotation in self.clipboard:
+                    clone = annotation.clone(offset)
+                    clone.page_index = self.page_index
+                    clones.append(clone)
+                self.document.annotations.extend(clones)
+                self.selected_ids = {clone.id for clone in clones}
+                self.mark_changed()
+            return
+        if not selected:
+            super().keyPressEvent(event)
+            return
+        directions = {
+            Qt.Key.Key_Left: (-1, 0),
+            Qt.Key.Key_Right: (1, 0),
+            Qt.Key.Key_Up: (0, -1),
+            Qt.Key.Key_Down: (0, 1),
+        }
+        if key in directions:
+            dx, dy = directions[key]
+            self.begin_change()
+            if modifiers & Qt.KeyboardModifier.ControlModifier:
+                step = float(
+                    self.config.get(
+                        "interaction.resize_large_step_pt"
+                        if modifiers & Qt.KeyboardModifier.ShiftModifier
+                        else "interaction.resize_step_pt",
+                        1,
+                    )
+                )
+                for annotation in selected:
+                    annotation.rect.width = max(5, annotation.rect.width + dx * step)
+                    annotation.rect.height = max(5, annotation.rect.height + dy * step)
+                    annotation.dirty = True
+            else:
+                step = float(
+                    self.config.get(
+                        "interaction.nudge_large_pt"
+                        if modifiers & Qt.KeyboardModifier.ShiftModifier
+                        else "interaction.nudge_pt",
+                        1,
+                    )
+                )
+                for annotation in selected:
+                    annotation.rect.x += dx * step
+                    annotation.rect.y += dy * step
+                    annotation.points = [
+                        (x + dx * step, y + dy * step) for x, y in annotation.points
+                    ]
+                    annotation.dirty = True
+            self.mark_changed()
+            return
+        super().keyPressEvent(event)
+
+
+class QuickEditPanel(QFrame):
+    def __init__(self, canvas: Canvas, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.canvas = canvas
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setStyleSheet("QFrame { background: white; border: 1px solid #9CA3AF; }")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 4)
+        self.font_size = QDoubleSpinBox()
+        self.font_size.setRange(1, 200)
+        self.font_size.setSuffix(" pt")
+        self.font_size.valueChanged.connect(self._font_size_changed)
+        layout.addWidget(QLabel("文字"))
+        layout.addWidget(self.font_size)
+        self.text_color_button = QPushButton("文字色")
+        self.background_button = QPushButton("背景")
+        self.border_color_button = QPushButton("枠線")
+        self.text_color_button.clicked.connect(lambda: self._choose_color("text_color"))
+        self.background_button.clicked.connect(lambda: self._choose_color("background_color"))
+        self.border_color_button.clicked.connect(lambda: self._choose_color("border_color"))
+        layout.addWidget(self.text_color_button)
+        layout.addWidget(self.background_button)
+        layout.addWidget(self.border_color_button)
+        self.border_style = QComboBox()
+        self.border_style.addItems(["none", "solid", "dashed", "dotted"])
+        self.border_style.currentTextChanged.connect(self._border_style_changed)
+        layout.addWidget(self.border_style)
+        fit_button = QPushButton("文字にフィット")
+        fit_button.clicked.connect(canvas.fit_selected_text)
+        layout.addWidget(fit_button)
+        duplicate_button = QPushButton("複製")
+        duplicate_button.clicked.connect(canvas.duplicate_selected)
+        layout.addWidget(duplicate_button)
+        delete_button = QPushButton("削除")
+        delete_button.clicked.connect(canvas.delete_selected)
+        layout.addWidget(delete_button)
+        self.hide()
+
+    def refresh(self) -> None:
+        selected = self.canvas.selected_annotations()
+        if not selected:
+            self.hide()
+            return
+        first = selected[0]
+        self.font_size.blockSignals(True)
+        self.font_size.setValue(first.font_size_pt)
+        self.font_size.blockSignals(False)
+        self.border_style.blockSignals(True)
+        self.border_style.setCurrentText(first.border_style)
+        self.border_style.blockSignals(False)
+        bounds = annotation_bounds(first)
+        point = self.canvas.pdf_to_screen(bounds.x, bounds.y)
+        self.adjustSize()
+        parent = self.parentWidget()
+        if parent:
+            x = max(4, min(int(point.x()), parent.width() - self.width() - 4))
+            y = max(4, int(point.y()) - self.height() - 8)
+            self.move(x, y)
+        self.show()
+        self.raise_()
+
+    def _apply(self, updater) -> None:
+        selected = self.canvas.selected_annotations()
+        if not selected:
+            return
+        self.canvas.begin_change()
+        for annotation in selected:
+            updater(annotation)
+            annotation.dirty = True
+        self.canvas.mark_changed()
+
+    def _font_size_changed(self, value: float) -> None:
+        self._apply(lambda annotation: setattr(annotation, "font_size_pt", value))
+
+    def _border_style_changed(self, value: str) -> None:
+        self._apply(lambda annotation: setattr(annotation, "border_style", value))
+
+    def _choose_color(self, field: str) -> None:
+        selected = self.canvas.selected_annotations()
+        if not selected:
+            return
+        color = QColorDialog.getColor(QColor(getattr(selected[0], field)), self)
+        if color.isValid():
+            self._apply(lambda annotation: setattr(annotation, field, color.name().upper()))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, config: Config):
+        super().__init__()
+        self.config = config
+        self.document: PdfDocument | None = None
+        self.setWindowTitle("PDF注釈リーダー")
+        self.resize(1200, 900)
+        self.canvas = Canvas(config)
+        self.scroll = QScrollArea()
+        self.scroll.setWidget(self.canvas)
+        self.scroll.setWidgetResizable(False)
+        self.setCentralWidget(self.scroll)
+        self.quick_edit = QuickEditPanel(self.canvas, self.scroll.viewport())
+        self.canvas.selection_changed.connect(self._selection_changed)
+        self.canvas.annotations_changed.connect(self._refresh_annotation_list)
+        self.canvas.status_changed.connect(self.statusBar().showMessage)
+
+        toolbar = QToolBar("メイン")
+        self.addToolBar(toolbar)
+        self._add_action(toolbar, "開く", self.open_file, QKeySequence.StandardKey.Open)
+        self._add_action(toolbar, "保存", self.save_file, QKeySequence.StandardKey.Save)
+        self._add_action(toolbar, "別名保存", self.save_as)
+        toolbar.addSeparator()
+        self._add_action(toolbar, "前ページ", lambda: self.change_page(-1))
+        self.page_label = QLabel("0 / 0")
+        toolbar.addWidget(self.page_label)
+        self._add_action(toolbar, "次ページ", lambda: self.change_page(1))
+        toolbar.addSeparator()
+        self._add_action(toolbar, "縮小", lambda: self.change_zoom(0.8))
+        self._add_action(toolbar, "拡大", lambda: self.change_zoom(1.25))
+        toolbar.addSeparator()
+        self._add_action(toolbar, "テキスト", lambda: self.start_create("text"))
+        self._add_action(toolbar, "テキストボックス", lambda: self.start_create("textbox"))
+        self._add_action(toolbar, "長方形", lambda: self.start_create("rectangle"))
+        self._add_action(toolbar, "楕円", lambda: self.start_create("ellipse"))
+        toolbar.addSeparator()
+        self.mirror_shape_checkbox = QCheckBox("図形もミラー")
+        self.mirror_shape_checkbox.setChecked(True)
+        toolbar.addWidget(self.mirror_shape_checkbox)
+        self._add_action(
+            toolbar,
+            "基準線ミラー",
+            lambda: self.canvas.start_mirror_line(self.mirror_shape_checkbox.isChecked()),
+        )
+        self._add_action(
+            toolbar,
+            "点対称",
+            lambda: self.canvas.start_point_symmetry(self.mirror_shape_checkbox.isChecked()),
+        )
+        self._add_action(toolbar, "基準点へ移動", self.canvas.start_move_to_point)
+        self._add_action(toolbar, "基準線へ整列", self.canvas.start_align_to_line)
+        toolbar.addSeparator()
+        self._add_action(toolbar, "元に戻す", self.canvas.undo, QKeySequence.StandardKey.Undo)
+        self._add_action(toolbar, "やり直す", self.canvas.redo, QKeySequence.StandardKey.Redo)
+
+        dock = QDockWidget("注釈一覧", self)
+        self.annotation_list = QListWidget()
+        self.annotation_list.itemClicked.connect(self._annotation_list_clicked)
+        dock.setWidget(self.annotation_list)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        self.statusBar().showMessage("PDFを開いてください")
+
+    def _add_action(self, toolbar: QToolBar, text: str, callback, shortcut=None) -> QAction:
+        action = QAction(text, self)
+        action.triggered.connect(callback)
+        if shortcut:
+            action.setShortcut(shortcut)
+        toolbar.addAction(action)
+        return action
+
+    def open_file(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "PDFを開く", "", "PDFファイル (*.pdf)"
+        )
+        if filename:
+            self.load_file(Path(filename))
+
+    def load_file(self, path: Path) -> None:
+        try:
+            document = PdfDocument(path, self.config)
+        except Exception as error:
+            QMessageBox.critical(self, "PDFを開けません", str(error))
+            return
+        if self.document:
+            self.document.close()
+        self.document = document
+        self.canvas.set_document(document)
+        self.setWindowTitle(f"PDF注釈リーダー - {path.name}")
+        self._update_page_label()
+        self._refresh_annotation_list()
+        message = f"{path.name} を開きました"
+        if document.backup_path:
+            message += f" / バックアップ: {document.backup_path.name}"
+        self.statusBar().showMessage(message)
+
+    def save_file(self) -> None:
+        if not self.document:
+            return
+        try:
+            self.document.save()
+        except Exception as error:
+            QMessageBox.critical(self, "保存できません", str(error))
+            return
+        self.canvas.refresh_page()
+        self._refresh_annotation_list()
+        message = "保存しました"
+        if self.document.font_warning:
+            message += f"（{self.document.font_warning}）"
+        self.statusBar().showMessage(message)
+
+    def save_as(self) -> None:
+        if not self.document:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "別名保存", str(self.document.path), "PDFファイル (*.pdf)"
+        )
+        if not filename:
+            return
+        try:
+            self.document.save(Path(filename))
+        except Exception as error:
+            QMessageBox.critical(self, "保存できません", str(error))
+            return
+        self.statusBar().showMessage("別名保存しました")
+
+    def change_page(self, delta: int) -> None:
+        if not self.document:
+            return
+        self.canvas.page_index = max(
+            0, min(self.document.page_count - 1, self.canvas.page_index + delta)
+        )
+        self.canvas.selected_ids.clear()
+        self.canvas.refresh_page()
+        self._update_page_label()
+
+    def change_zoom(self, factor: float) -> None:
+        minimum = float(self.config.get("viewer.min_zoom", 0.1))
+        maximum = float(self.config.get("viewer.max_zoom", 8.0))
+        self.canvas.zoom = max(minimum, min(maximum, self.canvas.zoom * factor))
+        self.canvas.refresh_page()
+
+    def start_create(self, kind: str) -> None:
+        self.canvas.pending_kind = kind
+        self.statusBar().showMessage("ページ上をクリックまたはドラッグして注釈を配置")
+
+    def _update_page_label(self) -> None:
+        if self.document:
+            self.page_label.setText(
+                f"{self.canvas.page_index + 1} / {self.document.page_count}"
+            )
+
+    def _selection_changed(self) -> None:
+        self.quick_edit.refresh()
+        self._update_page_label()
+
+    def _refresh_annotation_list(self) -> None:
+        self.annotation_list.clear()
+        if not self.document:
+            return
+        for annotation in self.document.annotations:
+            if annotation.deleted:
+                continue
+            label = annotation.text.replace("\n", " ")[:30] or annotation.kind
+            item = QListWidgetItem(
+                f"p.{annotation.page_index + 1} [{annotation.kind}] {label}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, annotation.id)
+            self.annotation_list.addItem(item)
+
+    def _annotation_list_clicked(self, item: QListWidgetItem) -> None:
+        if not self.document:
+            return
+        annotation_id = item.data(Qt.ItemDataRole.UserRole)
+        for annotation in self.document.annotations:
+            if annotation.id == annotation_id:
+                self.canvas.page_index = annotation.page_index
+                self.canvas.selected_ids = {annotation.id}
+                self.canvas.refresh_page()
+                break
