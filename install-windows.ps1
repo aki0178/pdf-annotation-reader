@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 $AppHome = Join-Path $env:LOCALAPPDATA "PDFAnnotationReader"

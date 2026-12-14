@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $AppHome = Join-Path $env:LOCALAPPDATA "PDFAnnotationReader"
 $AppDir = Join-Path $AppHome "app"
