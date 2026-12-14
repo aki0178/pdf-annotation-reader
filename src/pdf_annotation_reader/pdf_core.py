@@ -18,6 +18,7 @@ from fontTools.ttLib import TTFont
 
 from .config import Config
 from .geometry import annotation_bounds
+from .layers import LayerService
 from .models import Annotation, Rect
 
 
@@ -308,6 +309,7 @@ class PdfDocument:
         if self.doc.needs_pass:
             raise ValueError("パスワード保護PDFは初期版の対象外です")
         self.annotations: list[Annotation] = self._load_annotations()
+        self.layers = self._load_layers()
         self.font_resolver = FontResolver()
         self.font_warning: str | None = None
 
@@ -398,6 +400,99 @@ class PdfDocument:
                 result.append(annotation)
         return result
 
+    def _load_layers(self) -> LayerService:
+        names = list(self.config.get("layers.initial_layers", ["注釈"]))
+        default = str(self.config.get("layers.default_layer", "注釈"))
+        service = LayerService(names, default)
+        # 既存PDFのOCG（レイヤー）と表示状態を取り込む。
+        try:
+            with pikepdf.open(self.path) as pdf:
+                root = pdf.Root
+                properties = root.get("/OCProperties")
+                if properties is not None:
+                    off = set()
+                    config_dict = properties.get("/D")
+                    if config_dict is not None:
+                        for item in config_dict.get("/OFF", []):
+                            off.add(item.objgen)
+                    for ocg in properties.get("/OCGs", []):
+                        name = str(ocg.get("/Name", ""))
+                        if name:
+                            service.set_visible(name, ocg.objgen not in off)
+        except Exception:
+            pass
+        for annotation in self.annotations:
+            service.ensure(annotation.layer)
+        return service
+
+    def export_fixed(self, destination: Path) -> Path:
+        """表示中レイヤーの注釈を本文へ平坦化した固定版を書き出す。"""
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            suffix=".pdf", dir=destination.parent, delete=False
+        ) as tmp:
+            editable_path = Path(tmp.name)
+        try:
+            self._write_pdf(editable_path)
+            visible = set(self.layers.visible_names())
+            include = list(self.config.get("export.include_layers", []))
+            if include:
+                visible = set(include)
+            with pikepdf.open(editable_path) as pdf:
+                for page in pdf.pages:
+                    annots = list(page.get("/Annots", []))
+                    if not annots:
+                        continue
+                    resources = page.get("/Resources")
+                    if resources is None:
+                        resources = pikepdf.Dictionary()
+                        page.Resources = resources
+                    xobjects = resources.get("/XObject")
+                    if xobjects is None:
+                        xobjects = pikepdf.Dictionary()
+                        resources.XObject = xobjects
+                    commands: list[str] = []
+                    for index, annot in enumerate(annots):
+                        layer_name = None
+                        raw = annot.get("/PARData")
+                        if raw is not None:
+                            try:
+                                layer_name = json.loads(str(raw)).get("layer")
+                            except Exception:
+                                layer_name = None
+                        if layer_name is not None and layer_name not in visible:
+                            continue
+                        appearance = annot.get("/AP")
+                        if appearance is None:
+                            continue
+                        normal = appearance.get("/N")
+                        if normal is None:
+                            continue
+                        rect = [float(value) for value in annot.Rect]
+                        name = f"/PARFlat{index}"
+                        xobjects[name] = normal
+                        commands.append(
+                            f"q 1 0 0 1 {rect[0]:g} {rect[1]:g} cm {name} Do Q"
+                        )
+                    if commands:
+                        stream = pdf.make_stream(
+                            ("\n".join(commands) + "\n").encode("ascii")
+                        )
+                        contents = page.get("/Contents")
+                        if contents is None:
+                            page.Contents = stream
+                        elif isinstance(contents, pikepdf.Array):
+                            contents.append(stream)
+                        else:
+                            page.Contents = pikepdf.Array([contents, stream])
+                    if "/Annots" in page:
+                        del page.Annots
+                pdf.save(destination)
+        finally:
+            if editable_path.exists():
+                editable_path.unlink()
+        return destination
+
     def save(self, destination: Path | None = None) -> Path:
         destination = destination or self.path
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -416,6 +511,7 @@ class PdfDocument:
             self.doc.close()
             self.doc = fitz.open(self.path)
             self.annotations = self._load_annotations()
+            self.layers = self._load_layers()
         else:
             for annotation in self.annotations:
                 annotation.dirty = False
@@ -473,22 +569,78 @@ class PdfDocument:
                             ),
                         )
                     )
+            ocgs = self._ensure_ocgs(pdf)
             for page_index, page in enumerate(pdf.pages):
                 existing = list(page.get("/Annots", []))
                 kept = [annot for annot in existing if annot.objgen[0] not in removed_xrefs]
+                for annot in kept:
+                    raw = annot.get("/PARData")
+                    if raw is not None:
+                        try:
+                            layer_name = json.loads(str(raw)).get("layer")
+                        except Exception:
+                            layer_name = None
+                        if layer_name in ocgs:
+                            annot.OC = ocgs[layer_name]
                 for annotation in dirty:
                     if annotation.page_index != page_index:
                         continue
-                    kept.append(
-                        self._annotation_object(
-                            pdf, page, annotation, embedded_font, font_object
-                        )
+                    obj = self._annotation_object(
+                        pdf, page, annotation, embedded_font, font_object
                     )
+                    if annotation.layer in ocgs:
+                        obj.OC = ocgs[annotation.layer]
+                    kept.append(obj)
                 if kept:
                     page.Annots = pdf.make_indirect(pikepdf.Array(kept))
                 elif "/Annots" in page:
                     del page.Annots
             pdf.save(output_path)
+
+    def _ensure_ocgs(self, pdf: pikepdf.Pdf) -> dict[str, pikepdf.Object]:
+        root = pdf.Root
+        properties = root.get("/OCProperties")
+        existing: dict[str, pikepdf.Object] = {}
+        other_ocgs: list[pikepdf.Object] = []
+        if properties is not None:
+            for ocg in properties.get("/OCGs", []):
+                name = str(ocg.get("/Name", ""))
+                if name and self.layers.get(name) is not None:
+                    existing[name] = ocg
+                else:
+                    other_ocgs.append(ocg)
+        result: dict[str, pikepdf.Object] = {}
+        for layer in self.layers.layers:
+            ocg = existing.get(layer.name)
+            if ocg is None:
+                ocg = pdf.make_indirect(
+                    pikepdf.Dictionary(
+                        Type=pikepdf.Name("/OCG"),
+                        Name=pikepdf.String(layer.name),
+                    )
+                )
+            state = pikepdf.Name("/ON" if layer.visible else "/OFF")
+            ocg.Usage = pikepdf.Dictionary(
+                View=pikepdf.Dictionary(ViewState=state),
+                Print=pikepdf.Dictionary(PrintState=state),
+            )
+            result[layer.name] = ocg
+        all_ocgs = other_ocgs + [result[layer.name] for layer in self.layers.layers]
+        off = [result[layer.name] for layer in self.layers.layers if not layer.visible]
+        root.OCProperties = pikepdf.Dictionary(
+            OCGs=pikepdf.Array(all_ocgs),
+            D=pikepdf.Dictionary(
+                BaseState=pikepdf.Name("/ON"),
+                ON=pikepdf.Array(
+                    [result[layer.name] for layer in self.layers.layers if layer.visible]
+                ),
+                OFF=pikepdf.Array(off),
+                Order=pikepdf.Array(
+                    [pikepdf.String(layer.name) for layer in self.layers.layers]
+                ),
+            ),
+        )
+        return result
 
     def _pdf_rect(self, page: pikepdf.Page, bounds: Rect) -> pikepdf.Array:
         cropbox = [float(value) for value in page.CropBox] if "/CropBox" in page else [

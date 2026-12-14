@@ -11,7 +11,7 @@ elif ! python3 -c 'import fitz, pikepdf, fontTools' >/dev/null 2>&1; then
   python3 -m venv .venv-release
   PYTHON=".venv-release/bin/python"
   "$PYTHON" -m pip install --upgrade pip
-  "$PYTHON" -m pip install "PyMuPDF==1.26.*" "pikepdf==9.3.0" fonttools
+  "$PYTHON" -m pip install "PyMuPDF==1.26.*" "pikepdf>=9.3" fonttools
 fi
 PYTHONPATH=src "$PYTHON" -m unittest discover -s tests -v
 

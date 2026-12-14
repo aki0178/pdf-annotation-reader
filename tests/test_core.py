@@ -111,6 +111,45 @@ class CoreTest(unittest.TestCase):
             reopened.close()
             self.assertLess(path.stat().st_size, 1_000_000)
 
+    def test_layers_ocg_and_fixed_export(self) -> None:
+        import pikepdf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "layers.pdf"
+            doc = fitz.open()
+            doc.new_page(width=595, height=842)
+            doc.save(path)
+            doc.close()
+
+            document = PdfDocument(path, self.config)
+            service = AnnotationService(self.config)
+            visible = service.create(0, "rectangle", Rect(50, 50, 80, 40), "")
+            visible.layer = "注釈"
+            hidden = service.create(0, "rectangle", Rect(50, 150, 80, 40), "")
+            hidden.layer = "作業用"
+            document.annotations.extend([visible, hidden])
+            document.layers.set_visible("作業用", False)
+            document.save()
+            document.close()
+
+            with pikepdf.open(path) as pdf:
+                ocgs = pdf.Root.OCProperties.OCGs
+                names = [str(ocg.Name) for ocg in ocgs]
+                self.assertIn("注釈", names)
+                self.assertIn("作業用", names)
+                annots = list(pdf.pages[0].Annots)
+                self.assertEqual(len(annots), 2)
+                self.assertTrue(all("/OC" in annot for annot in annots))
+
+            reopened = PdfDocument(path, self.config)
+            self.assertFalse(reopened.layers.is_visible("作業用"))
+            fixed = Path(tmp) / "fixed.pdf"
+            reopened.export_fixed(fixed)
+            reopened.close()
+            with pikepdf.open(fixed) as pdf:
+                self.assertNotIn("/Annots", pdf.pages[0])
+                contents = pdf.pages[0].Contents.read_bytes()
+                self.assertIn(b"PARFlat", contents)
 
 if __name__ == "__main__":
     unittest.main()

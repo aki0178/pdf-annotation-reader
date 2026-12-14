@@ -113,13 +113,32 @@ class Canvas(QWidget):
         self.update()
         self.selection_changed.emit()
 
-    def current_annotations(self) -> list[Annotation]:
+    def current_annotations(self, visible_only: bool = True) -> list[Annotation]:
         if not self.document:
             return []
         return [
             annotation
             for annotation in self.document.annotations
-            if annotation.page_index == self.page_index and not annotation.deleted
+            if annotation.page_index == self.page_index
+            and not annotation.deleted
+            and (not visible_only or self.document.layers.is_visible(annotation.layer))
+        ]
+
+    def selectable_annotations(self) -> list[Annotation]:
+        if not self.document:
+            return []
+        return [
+            annotation
+            for annotation in self.current_annotations()
+            if self.document.layers.is_selectable(
+                annotation.layer,
+                exclude_hidden=bool(
+                    self.config.get("layers.exclude_hidden_from_selection", True)
+                ),
+                exclude_locked=bool(
+                    self.config.get("layers.exclude_locked_from_selection", True)
+                ),
+            )
         ]
 
     def selected_annotations(self) -> list[Annotation]:
@@ -325,7 +344,7 @@ class Canvas(QWidget):
 
     def _hit_annotation(self, pdf_point: tuple[float, float]) -> Annotation | None:
         tolerance = float(self.config.get("interaction.hit_tolerance_px", 6)) / self.zoom
-        for annotation in reversed(self.current_annotations()):
+        for annotation in reversed(self.selectable_annotations()):
             if point_in_annotation(annotation, pdf_point[0], pdf_point[1], tolerance):
                 return annotation
         return None
@@ -470,6 +489,7 @@ class Canvas(QWidget):
                     return
             self.begin_change()
             annotation = self.service.create(self.page_index, drag["kind"], rect, text)
+            annotation.layer = self.document.layers.active_layer
             self.document.annotations.append(annotation)
             self.selected_ids = {annotation.id}
             self.edit_mode = "size"
@@ -494,7 +514,7 @@ class Canvas(QWidget):
             found = {
                 annotation.id
                 for annotation in select_by_rectangle(
-                    self.current_annotations(), selection, crossing
+                    self.selectable_annotations(), selection, crossing
                 )
             }
             if drag["subtractive"]:
@@ -908,6 +928,7 @@ class MainWindow(QMainWindow):
         self._add_action(toolbar, "開く", self.open_file, QKeySequence.StandardKey.Open)
         self._add_action(toolbar, "保存", self.save_file, QKeySequence.StandardKey.Save)
         self._add_action(toolbar, "別名保存", self.save_as)
+        self._add_action(toolbar, "固定版書き出し", self.export_fixed)
         toolbar.addSeparator()
         self._add_action(toolbar, "前ページ", lambda: self.change_page(-1))
         self.page_label = QLabel("0 / 0")
@@ -946,6 +967,30 @@ class MainWindow(QMainWindow):
         self.annotation_list.itemClicked.connect(self._annotation_list_clicked)
         dock.setWidget(self.annotation_list)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+
+        layer_dock = QDockWidget("レイヤー", self)
+        layer_widget = QWidget()
+        layer_layout = QVBoxLayout(layer_widget)
+        self.layer_list = QListWidget()
+        self.layer_list.itemClicked.connect(self._layer_clicked)
+        self.layer_list.itemChanged.connect(self._layer_item_changed)
+        layer_layout.addWidget(self.layer_list)
+        layer_buttons = QHBoxLayout()
+        for label, callback in [
+            ("追加", self._add_layer),
+            ("名前変更", self._rename_layer),
+            ("単独表示", self._solo_layer),
+            ("全表示", self._show_all_layers),
+            ("ロック切替", self._toggle_layer_lock),
+            ("選択を移動", self._move_selected_to_layer),
+            ("削除", self._remove_layer),
+        ]:
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            layer_buttons.addWidget(button)
+        layer_layout.addLayout(layer_buttons)
+        layer_dock.setWidget(layer_widget)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, layer_dock)
         self.statusBar().showMessage("PDFを開いてください")
 
     def _add_action(self, toolbar: QToolBar, text: str, callback, shortcut=None) -> QAction:
@@ -976,6 +1021,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"PDF注釈リーダー - {path.name}")
         self._update_page_label()
         self._refresh_annotation_list()
+        self._refresh_layer_list()
         message = f"{path.name} を開きました"
         if document.backup_path:
             message += f" / バックアップ: {document.backup_path.name}"
@@ -1037,6 +1083,150 @@ class MainWindow(QMainWindow):
                 f"{self.canvas.page_index + 1} / {self.document.page_count}"
             )
 
+    def export_fixed(self) -> None:
+        if not self.document:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self,
+            "固定版書き出し",
+            str(self.document.path.with_name(self.document.path.stem + "-fixed.pdf")),
+            "PDFファイル (*.pdf)",
+        )
+        if not filename:
+            return
+        try:
+            self.document.export_fixed(Path(filename))
+        except Exception as error:
+            QMessageBox.critical(self, "書き出せません", str(error))
+            return
+        self.statusBar().showMessage("固定版を書き出しました（表示中レイヤーのみ平坦化）")
+
+    def _refresh_layer_list(self) -> None:
+        self.layer_list.blockSignals(True)
+        self.layer_list.clear()
+        if self.document:
+            for layer in self.document.layers.layers:
+                mark = "● " if layer.name == self.document.layers.active_layer else "○ "
+                lock = " [ロック]" if layer.locked else ""
+                item = QListWidgetItem(f"{mark}{layer.name}{lock}")
+                item.setData(Qt.ItemDataRole.UserRole, layer.name)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(
+                    Qt.CheckState.Checked if layer.visible else Qt.CheckState.Unchecked
+                )
+                self.layer_list.addItem(item)
+        self.layer_list.blockSignals(False)
+
+    def _selected_layer_name(self) -> str | None:
+        item = self.layer_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def _layer_clicked(self, item: QListWidgetItem) -> None:
+        if not self.document:
+            return
+        self.document.layers.active_layer = item.data(Qt.ItemDataRole.UserRole)
+        self._refresh_layer_list()
+        self.statusBar().showMessage(
+            f"アクティブレイヤー: {self.document.layers.active_layer}"
+        )
+
+    def _layer_item_changed(self, item: QListWidgetItem) -> None:
+        if not self.document:
+            return
+        name = item.data(Qt.ItemDataRole.UserRole)
+        self.document.layers.set_visible(
+            name, item.checkState() == Qt.CheckState.Checked
+        )
+        self.canvas.selected_ids = {
+            annotation.id
+            for annotation in self.canvas.selected_annotations()
+            if self.document.layers.is_visible(annotation.layer)
+        }
+        self.canvas.update()
+        self._refresh_annotation_list()
+
+    def _add_layer(self) -> None:
+        if not self.document:
+            return
+        name, ok = QInputDialog.getText(self, "レイヤー追加", "レイヤー名")
+        if ok and name.strip():
+            self.document.layers.add(name.strip())
+            self._refresh_layer_list()
+
+    def _rename_layer(self) -> None:
+        if not self.document:
+            return
+        old = self._selected_layer_name()
+        if not old:
+            return
+        name, ok = QInputDialog.getText(self, "レイヤー名変更", "新しい名前", text=old)
+        if ok and name.strip() and self.document.layers.rename(old, name.strip()):
+            for annotation in self.document.annotations:
+                if annotation.layer == old:
+                    annotation.layer = name.strip()
+                    annotation.dirty = True
+            self._refresh_layer_list()
+            self._refresh_annotation_list()
+
+    def _solo_layer(self) -> None:
+        if not self.document:
+            return
+        name = self._selected_layer_name()
+        if name:
+            self.document.layers.solo(name)
+            self.canvas.selected_ids.clear()
+            self.canvas.update()
+            self._refresh_layer_list()
+
+    def _show_all_layers(self) -> None:
+        if not self.document:
+            return
+        self.document.layers.show_all()
+        self.canvas.update()
+        self._refresh_layer_list()
+
+    def _toggle_layer_lock(self) -> None:
+        if not self.document:
+            return
+        name = self._selected_layer_name()
+        if name:
+            layer = self.document.layers.ensure(name)
+            self.document.layers.set_locked(name, not layer.locked)
+            self.canvas.selected_ids.clear()
+            self.canvas.update()
+            self._refresh_layer_list()
+
+    def _move_selected_to_layer(self) -> None:
+        if not self.document:
+            return
+        name = self._selected_layer_name()
+        if not name:
+            return
+        self.canvas.begin_change()
+        for annotation in self.canvas.selected_annotations():
+            annotation.layer = name
+            annotation.dirty = True
+        self.canvas.mark_changed()
+        self._refresh_annotation_list()
+
+    def _remove_layer(self) -> None:
+        if not self.document:
+            return
+        name = self._selected_layer_name()
+        if not name:
+            return
+        destination = self.document.layers.remove(name)
+        if destination is None:
+            self.statusBar().showMessage("最後のレイヤーは削除できません")
+            return
+        for annotation in self.document.annotations:
+            if annotation.layer == name:
+                annotation.layer = destination
+                annotation.dirty = True
+        self.canvas.update()
+        self._refresh_layer_list()
+        self._refresh_annotation_list()
+
     def _selection_changed(self) -> None:
         self.quick_edit.refresh()
         self._update_page_label()
@@ -1050,7 +1240,7 @@ class MainWindow(QMainWindow):
                 continue
             label = annotation.text.replace("\n", " ")[:30] or annotation.kind
             item = QListWidgetItem(
-                f"p.{annotation.page_index + 1} [{annotation.kind}] {label}"
+                f"p.{annotation.page_index + 1} [{annotation.layer}/{annotation.kind}] {label}"
             )
             item.setData(Qt.ItemDataRole.UserRole, annotation.id)
             self.annotation_list.addItem(item)
