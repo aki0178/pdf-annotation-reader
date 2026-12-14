@@ -45,8 +45,12 @@ if (-not (Test-Path $venvPython)) {
     if ($LASTEXITCODE -ne 0) { throw "仮想環境の作成に失敗しました。" }
 }
 
+$previousErrorAction = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 & $venvPython -c "import PySide6, fitz, pikepdf, fontTools" 2>$null
-if ($LASTEXITCODE -ne 0) {
+$importExitCode = $LASTEXITCODE
+$ErrorActionPreference = $previousErrorAction
+if ($importExitCode -ne 0) {
     & $venvPython -m pip install --upgrade pip
     & $venvPython -m pip install -r requirements.txt
     if ($LASTEXITCODE -ne 0) { throw "依存関係のインストールに失敗しました。" }
