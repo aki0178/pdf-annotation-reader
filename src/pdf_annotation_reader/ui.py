@@ -362,6 +362,23 @@ class Canvas(QWidget):
         screen_point = event.position()
         pdf_point = self.screen_to_pdf(screen_point)
         modifiers = event.modifiers()
+        if self.pending_kind in {"text", "textbox"}:
+            kind = self.pending_kind
+            self.pending_kind = None
+            text, ok = QInputDialog.getMultiLineText(self, "注釈テキスト", "テキスト", "")
+            if ok:
+                width = float(self.config.get("annotation.new_width_pt", 180))
+                height = float(self.config.get("annotation.new_height_pt", 48))
+                rect = Rect(pdf_point[0], pdf_point[1], width, height)
+                self.begin_change()
+                annotation = self.service.create(self.page_index, kind, rect, text)
+                annotation.layer = self.document.layers.active_layer
+                self.document.annotations.append(annotation)
+                self.selected_ids = {annotation.id}
+                self.edit_mode = "size"
+                self.mark_changed()
+            self.update()
+            return
         if self.pending_kind:
             self._drag = {
                 "type": "create",
