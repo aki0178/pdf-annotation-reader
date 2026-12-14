@@ -6,9 +6,11 @@ cd "$(dirname "$0")/.."
 PYTHON="python3"
 if [[ -x .venv/bin/python ]]; then
   PYTHON=".venv/bin/python"
-fi
-if ! "$PYTHON" -c 'import PySide6, fitz, pikepdf, fontTools' >/dev/null 2>&1; then
-  "$PYTHON" -m pip install -r requirements.txt
+elif ! python3 -c 'import fitz, pikepdf, fontTools' >/dev/null 2>&1; then
+  python3 -m venv .venv-release
+  PYTHON=".venv-release/bin/python"
+  "$PYTHON" -m pip install --upgrade pip
+  "$PYTHON" -m pip install "PyMuPDF==1.26.*" "pikepdf==9.3.0" fonttools
 fi
 PYTHONPATH=src "$PYTHON" -m unittest discover -s tests -v
 
@@ -18,6 +20,7 @@ rsync -a \
   --exclude '.git/' \
   --exclude '.github/' \
   --exclude '.venv/' \
+  --exclude '.venv-release/' \
   --exclude '__pycache__/' \
   --exclude 'samples/*.pdf' \
   ./ dist/pdf-annotation-reader/
