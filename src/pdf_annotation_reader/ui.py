@@ -83,6 +83,7 @@ class Canvas(QWidget):
         self.pending_reference_line: tuple[tuple[float, float], tuple[float, float]] | None = None
         self.pending_reference_point: tuple[float, float] | None = None
         self.clipboard: list[Annotation] = []
+        self.pending_rectangle: dict | None = None
         self._page_pixmap: QPixmap | None = None
         self._drag: dict | None = None
         self.setMinimumSize(700, 900)
@@ -213,9 +214,12 @@ class Canvas(QWidget):
             painter.drawEllipse(self._drag["start_screen"], 3.5, 3.5)
             painter.drawEllipse(self._drag["current_screen"], 3.5, 3.5)
             painter.restore()
-        if self._drag and self._drag.get("type") == "rectangle":
-            start = self._drag["start_screen"]
-            current = self._drag["current_screen"]
+        rectangle = self.pending_rectangle or (
+            self._drag if self._drag and self._drag.get("type") == "rectangle" else None
+        )
+        if rectangle:
+            start = rectangle["start_screen"]
+            current = rectangle["current_screen"]
             crossing = current.x() < start.x()
             color = QColor(
                 str(
@@ -389,6 +393,19 @@ class Canvas(QWidget):
                 self.status_changed.emit("基準点を作成しました。Enterで実行、クリックで置き直し、Escで中止")
                 self.update()
                 return
+        if self.pending_rectangle:
+            rectangle = self.pending_rectangle
+            self.pending_rectangle = None
+            self._update_rectangle_selection(rectangle, pdf_point, screen_point)
+            distance = (screen_point - rectangle["start_screen"]).manhattanLength()
+            if distance < 4 and not rectangle["additive"] and not rectangle["subtractive"]:
+                self.selected_ids.clear()
+                self.status_changed.emit("選択を解除しました")
+            else:
+                self.status_changed.emit(f"矩形選択を確定: {len(self.selected_ids)}件")
+            self.edit_mode = "size"
+            self.mark_changed()
+            return
         handle = self._hit_handle(screen_point)
         if handle:
             annotation, handle_name = handle
@@ -434,7 +451,7 @@ class Canvas(QWidget):
         else:
             if not (modifiers & Qt.KeyboardModifier.ShiftModifier):
                 self.selected_ids.clear()
-            self._drag = {
+            self.pending_rectangle = {
                 "type": "rectangle",
                 "start_pdf": pdf_point,
                 "current_pdf": pdf_point,
@@ -444,10 +461,44 @@ class Canvas(QWidget):
                 "subtractive": bool(modifiers & Qt.KeyboardModifier.AltModifier),
                 "base_selection": set(self.selected_ids),
             }
+            self.status_changed.emit("矩形選択を開始しました。もう一度クリックで確定、Escで中止")
         self.update()
         self.selection_changed.emit()
 
+    def _update_rectangle_selection(self, rectangle, pdf_point, screen_point) -> None:
+        rectangle["current_pdf"] = pdf_point
+        rectangle["current_screen"] = screen_point
+        start = rectangle["start_pdf"]
+        selection = Rect(
+            start[0], start[1], pdf_point[0] - start[0], pdf_point[1] - start[1]
+        )
+        crossing = pdf_point[0] < start[0]
+        found = {
+            annotation.id
+            for annotation in select_by_rectangle(
+                self.selectable_annotations(), selection, crossing
+            )
+        }
+        if rectangle["subtractive"]:
+            self.selected_ids = rectangle["base_selection"] - found
+        elif rectangle["additive"]:
+            self.selected_ids = rectangle["base_selection"] | found
+        else:
+            self.selected_ids = found
+        self.edit_mode = "size"
+        self.status_changed.emit(
+            f"{'Crossing' if crossing else 'Window'}選択: {len(found)}件（クリックで確定）"
+        )
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self.pending_rectangle and self.document:
+            self._update_rectangle_selection(
+                self.pending_rectangle,
+                self.screen_to_pdf(event.position()),
+                event.position(),
+            )
+            self.mark_changed()
+            return
         if not self._drag or not self.document:
             return
         if not (event.buttons() & Qt.MouseButton.LeftButton):
@@ -856,6 +907,7 @@ class Canvas(QWidget):
             self.reference_line = None
             self.reference_point = None
             self.pending_kind = None
+            self.pending_rectangle = None
             self._drag = None
             self.selected_ids.clear()
             self.edit_mode = "size"
