@@ -18,10 +18,12 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QColorDialog,
     QCheckBox,
     QComboBox,
     QDockWidget,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -55,6 +57,7 @@ from .geometry import (
 )
 from .history import History
 from .models import Annotation, Rect
+from .ocr import OcrText
 from .pdf_core import PdfDocument
 
 
@@ -1120,6 +1123,130 @@ class QuickEditPanel(QFrame):
             self._apply(lambda annotation: setattr(annotation, field, color.name().upper()))
 
 
+class TextResultsDialog(QDialog):
+    def __init__(self, window: "MainWindow", results: list[OcrText], title: str):
+        super().__init__(window)
+        self.window = window
+        self.results = results
+        self.setWindowTitle(title)
+        self.resize(720, 520)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"{len(results)}件。複数選択できます。"))
+        self.list_widget = QListWidget()
+        self.list_widget.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        for index, item in enumerate(results):
+            label = item.text
+            if item.source == "ocr":
+                label += f"  （信頼度 {item.confidence:.0f}）"
+            list_item = QListWidgetItem(label)
+            list_item.setData(Qt.ItemDataRole.UserRole, index)
+            self.list_widget.addItem(list_item)
+        layout.addWidget(self.list_widget)
+        options = QHBoxLayout()
+        options.addWidget(QLabel("注釈の種類"))
+        self.kind_combo = QComboBox()
+        self.kind_combo.addItems(["textbox", "text"])
+        options.addWidget(self.kind_combo)
+        options.addWidget(QLabel("出力方向"))
+        self.direction_combo = QComboBox()
+        self.direction_combo.addItems(["right", "below", "left", "above"])
+        default_direction = str(
+            window.config.get("ocr.annotation_direction", "right")
+        )
+        if default_direction in ["right", "below", "left", "above"]:
+            self.direction_combo.setCurrentText(default_direction)
+        options.addWidget(self.direction_combo)
+        layout.addLayout(options)
+        buttons = QHBoxLayout()
+        for label, callback in [
+            ("選択を注釈として出力", self._output_annotations),
+            ("全件を注釈として出力", self._output_all),
+            ("選択をコピー", self._copy_selected),
+            ("透明テキスト層付きで書き出し", self._export_text_layer),
+            ("閉じる", self.close),
+        ]:
+            button = QPushButton(label)
+            button.clicked.connect(callback)
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+
+    def _selected_results(self) -> list[OcrText]:
+        return [
+            self.results[item.data(Qt.ItemDataRole.UserRole)]
+            for item in self.list_widget.selectedItems()
+        ]
+
+    def _output(self, results: list[OcrText]) -> None:
+        if not results or not self.window.document:
+            return
+        canvas = self.window.canvas
+        canvas.begin_change()
+        gap = float(self.window.config.get("ocr.annotation_gap_pt", 8))
+        width = float(self.window.config.get("annotation.new_width_pt", 180))
+        height = float(self.window.config.get("annotation.new_height_pt", 48))
+        direction = self.direction_combo.currentText()
+        created = []
+        self.window.document.layers.ensure("OCR")
+        for item in results:
+            if direction == "right":
+                x, y = item.rect.x2 + gap, item.rect.y
+            elif direction == "below":
+                x, y = item.rect.x, item.rect.y2 + gap
+            elif direction == "left":
+                x, y = item.rect.x - gap - width, item.rect.y
+            else:
+                x, y = item.rect.x, item.rect.y - gap - height
+            annotation = canvas.service.create(
+                canvas.page_index,
+                self.kind_combo.currentText(),
+                Rect(max(0.0, x), max(0.0, y), width, height),
+                item.text,
+            )
+            annotation.layer = "OCR"
+            self.window.document.annotations.append(annotation)
+            created.append(annotation)
+        canvas.selected_ids = {annotation.id for annotation in created}
+        canvas.mark_changed()
+        self.window._refresh_annotation_list()
+        self.window._refresh_layer_list()
+        self.window.statusBar().showMessage(f"注釈を{len(created)}件出力しました")
+
+    def _output_annotations(self) -> None:
+        self._output(self._selected_results())
+
+    def _output_all(self) -> None:
+        self._output(self.results)
+
+    def _copy_selected(self) -> None:
+        text = "\n".join(item.text for item in self._selected_results())
+        if text:
+            QApplication.clipboard().setText(text)
+
+    def _export_text_layer(self) -> None:
+        if not self.window.document:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self,
+            "透明テキスト層付きで書き出し",
+            str(
+                self.window.document.path.with_name(
+                    self.window.document.path.stem + "-ocr.pdf"
+                )
+            ),
+            "PDFファイル (*.pdf)",
+        )
+        if not filename:
+            return
+        try:
+            self.window.document.export_with_text_layer(
+                Path(filename), self.window.canvas.page_index, self.results
+            )
+        except Exception as error:
+            QMessageBox.critical(self, "書き出せません", str(error))
+            return
+        self.window.statusBar().showMessage("透明テキスト層付きPDFを書き出しました")
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: Config):
         super().__init__()
@@ -1172,6 +1299,9 @@ class MainWindow(QMainWindow):
         )
         self._add_action(toolbar, "基準点へ移動", self.canvas.start_move_to_point)
         self._add_action(toolbar, "基準線へ整列", self.canvas.start_align_to_line)
+        toolbar.addSeparator()
+        self._add_action(toolbar, "文字抽出", self.extract_text)
+        self._add_action(toolbar, "OCR", self.run_ocr)
         toolbar.addSeparator()
         self._add_action(toolbar, "元に戻す", self.canvas.undo, QKeySequence.StandardKey.Undo)
         self._add_action(toolbar, "やり直す", self.canvas.redo, QKeySequence.StandardKey.Redo)
@@ -1296,6 +1426,45 @@ class MainWindow(QMainWindow):
             self.page_label.setText(
                 f"{self.canvas.page_index + 1} / {self.document.page_count}"
             )
+
+    def extract_text(self) -> None:
+        if not self.document:
+            return
+        results = self.document.extract_text(self.canvas.page_index)
+        if not results:
+            QMessageBox.information(
+                self,
+                "文字抽出",
+                "このページに既存テキスト層がありません。OCRを使ってください。",
+            )
+            return
+        TextResultsDialog(self, results, "既存文字の抽出結果").exec()
+
+    def run_ocr(self) -> None:
+        if not self.document:
+            return
+        if (
+            self.config.get("ocr.warn_existing_text_layer", True)
+            and self.document.extract_text(self.canvas.page_index)
+        ):
+            answer = QMessageBox.question(
+                self,
+                "OCR",
+                "このページには既存テキスト層があります。OCRを続けますか？",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.statusBar().showMessage("OCR実行中...")
+        QApplication.processEvents()
+        try:
+            results = self.document.ocr_page(self.canvas.page_index)
+        except Exception as error:
+            QMessageBox.critical(self, "OCRできません", str(error))
+            return
+        if not results:
+            QMessageBox.information(self, "OCR", "文字を検出できませんでした。")
+            return
+        TextResultsDialog(self, results, "OCR結果").exec()
 
     def export_fixed(self) -> None:
         if not self.document:

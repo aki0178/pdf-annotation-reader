@@ -19,6 +19,7 @@ from fontTools.ttLib import TTFont
 from .config import Config
 from .geometry import annotation_bounds
 from .layers import LayerService
+from .ocr import OcrService, OcrText
 from .models import Annotation, Rect
 
 
@@ -331,6 +332,55 @@ class PdfDocument:
         matrix = fitz.Matrix(dpi / 72 * zoom, dpi / 72 * zoom)
         pixmap = page.get_pixmap(matrix=matrix, alpha=False)
         return pixmap.tobytes("png")
+
+    def extract_text(self, page_index: int) -> list[OcrText]:
+        page = self.doc[page_index]
+        results: list[OcrText] = []
+        data = page.get_text("dict")
+        for block in data.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                text = "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+                if not text:
+                    continue
+                x0, y0, x1, y1 = line["bbox"]
+                results.append(
+                    OcrText(
+                        text=text,
+                        rect=Rect(x0, y0, max(1.0, x1 - x0), max(1.0, y1 - y0)),
+                        confidence=100.0,
+                        source="text_layer",
+                    )
+                )
+        return results
+
+    def ocr_page(self, page_index: int) -> list[OcrText]:
+        page = self.doc[page_index]
+        dpi = float(self.config.get("ocr.render_dpi", 300))
+        pixmap = page.get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72), alpha=False)
+        service = OcrService(self.config)
+        return service.recognize_image(
+            pixmap.tobytes("png"), page.rect.width, page.rect.height
+        )
+
+    def export_with_text_layer(
+        self, destination: Path, page_index: int, results: list[OcrText]
+    ) -> Path:
+        """OCR結果を透明テキスト層として付けたPDFを書き出す。"""
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with fitz.open(self.path) as doc:
+            page = doc[page_index]
+            for item in results:
+                fontsize = max(4.0, item.rect.height * 0.9)
+                page.insert_text(
+                    (item.rect.x, item.rect.y + item.rect.height * 0.85),
+                    item.text,
+                    fontsize=fontsize,
+                    render_mode=3,
+                )
+            doc.save(destination)
+        return destination
 
     def _custom_metadata(self) -> dict[int, dict]:
         metadata: dict[int, dict] = {}

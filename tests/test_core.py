@@ -150,6 +150,21 @@ class CoreTest(unittest.TestCase):
                 self.assertNotIn("/Annots", pdf.pages[0])
                 contents = pdf.pages[0].Contents.read_bytes()
                 self.assertIn(b"PARFlat", contents)
+    def test_extract_text_and_text_layer_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "text.pdf"
+            doc = fitz.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((72, 72), "Hello annotation")
+            doc.save(path)
+            doc.close()
+            document = PdfDocument(path, self.config)
+            results = document.extract_text(0)
+            self.assertTrue(any("Hello" in item.text for item in results))
+            exported = Path(tmp) / "ocr.pdf"
+            document.export_with_text_layer(exported, 0, results)
+            document.close()
+            self.assertTrue(exported.exists() and exported.stat().st_size > 0)
 
 if __name__ == "__main__":
     unittest.main()
