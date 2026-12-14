@@ -450,6 +450,8 @@ class Canvas(QWidget):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if not self._drag or not self.document:
             return
+        if not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
         screen_point = event.position()
         pdf_point = self.screen_to_pdf(screen_point)
         modifiers = event.modifiers()
@@ -536,6 +538,22 @@ class Canvas(QWidget):
             if self.history._undo:
                 self.history._undo.pop()
         self.mark_changed()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        drag = self._drag
+        self._drag = None
+        if drag and drag.get("type") == "rectangle":
+            distance = (
+                event.position() - drag["start_screen"]
+            ).manhattanLength()
+            if distance < 4 and not drag.get("additive") and not drag.get("subtractive"):
+                self.selected_ids.clear()
+                self.edit_mode = "size"
+                self.status_changed.emit("選択を解除しました")
+            self.mark_changed()
+        self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if not self.document:
@@ -713,19 +731,19 @@ class Canvas(QWidget):
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Escape:
-            if self.transform_mode or self.pending_kind:
-                self.transform_mode = None
-                self.transform_points.clear()
-                self.pending_reference_line = None
-                self.pending_reference_point = None
-                self.pending_kind = None
-                self.setCursor(Qt.CursorShape.ArrowCursor)
-                self.status_changed.emit("コマンドを中止しました")
-            elif self.selected_ids:
-                self.selected_ids.clear()
-                self.edit_mode = "size"
-                self.status_changed.emit("選択を解除しました")
-                self.mark_changed()
+            self.transform_mode = None
+            self.transform_points.clear()
+            self.pending_reference_line = None
+            self.pending_reference_point = None
+            self.reference_line = None
+            self.reference_point = None
+            self.pending_kind = None
+            self._drag = None
+            self.selected_ids.clear()
+            self.edit_mode = "size"
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.status_changed.emit("選択を解除しました")
+            self.mark_changed()
             self.update()
             return
         if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter} and self.transform_mode:
