@@ -61,6 +61,7 @@ from .pdf_core import PdfDocument
 class Canvas(QWidget):
     annotations_changed = Signal()
     selection_changed = Signal()
+    editing_started = Signal()
     status_changed = Signal(str)
 
     def __init__(self, config: Config, parent: QWidget | None = None):
@@ -269,7 +270,8 @@ class Canvas(QWidget):
             painter.drawRect(local)
         if annotation.kind in {"text", "textbox"}:
             font = QFont(annotation.font_family)
-            font.setPointSizeF(annotation.font_size_pt)
+            # ローカル座標はpt単位なので、文字もptをピクセル数として扱う。
+            font.setPixelSize(max(1, round(annotation.font_size_pt)))
             painter.setFont(font)
             painter.setPen(QColor(annotation.text_color))
             padding = float(self.config.get("annotation.text_padding_pt", 4))
@@ -566,6 +568,8 @@ class Canvas(QWidget):
                     (x + dx, y + dy) for x, y in original.points
                 ]
                 annotation.dirty = True
+            if not drag["moved"]:
+                self.editing_started.emit()
             drag["moved"] = True
         elif drag["type"] in {"resize", "angle"}:
             annotation = drag["annotation"]
@@ -610,6 +614,8 @@ class Canvas(QWidget):
                     rect.height = height
                 annotation.rect = rect
             annotation.dirty = True
+            if not drag["moved"]:
+                self.editing_started.emit()
             drag["moved"] = True
         self.mark_changed()
 
@@ -772,12 +778,16 @@ class Canvas(QWidget):
         padding = float(self.config.get("annotation.text_padding_pt", 4))
         for annotation in selected:
             font = QFont(annotation.font_family)
-            font.setPointSizeF(annotation.font_size_pt)
+            font.setPixelSize(max(1, round(annotation.font_size_pt)))
             metrics = QFontMetricsF(font)
             lines = annotation.text.splitlines() or [""]
-            text_width = max(metrics.horizontalAdvance(line) for line in lines)
-            line_height = annotation.font_size_pt * float(
-                self.config.get("annotation.line_height_ratio", 1.25)
+            text_width = max(
+                metrics.boundingRect(line).width() if line else 0 for line in lines
+            )
+            line_height = max(
+                metrics.lineSpacing(),
+                annotation.font_size_pt
+                * float(self.config.get("annotation.line_height_ratio", 1.25)),
             )
             if self.config.get("annotation.fit_width", True):
                 annotation.rect.width = text_width + padding * 2 + annotation.border_width_pt * 2
@@ -940,6 +950,8 @@ class QuickEditPanel(QFrame):
     def __init__(self, canvas: Canvas, parent: QWidget | None = None):
         super().__init__(parent)
         self.canvas = canvas
+        self._suppressed_selection: frozenset[str] | None = None
+        canvas.editing_started.connect(self._suppress_until_reselect)
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setStyleSheet("QFrame { background: white; border: 1px solid #9CA3AF; }")
         layout = QHBoxLayout(self)
@@ -974,11 +986,21 @@ class QuickEditPanel(QFrame):
         layout.addWidget(delete_button)
         self.hide()
 
+    def _suppress_until_reselect(self) -> None:
+        self._suppressed_selection = frozenset(self.canvas.selected_ids)
+        self.hide()
+
     def refresh(self) -> None:
         selected = self.canvas.selected_annotations()
         if not selected:
+            self._suppressed_selection = None
             self.hide()
             return
+        if self._suppressed_selection is not None:
+            if frozenset(self.canvas.selected_ids) == self._suppressed_selection:
+                self.hide()
+                return
+            self._suppressed_selection = None
         first = selected[0]
         self.font_size.blockSignals(True)
         self.font_size.setValue(first.font_size_pt)
