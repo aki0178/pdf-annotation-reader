@@ -842,9 +842,7 @@ class Canvas(QWidget):
             font.setPixelSize(max(1, round(annotation.font_size_pt)))
             metrics = QFontMetricsF(font)
             lines = annotation.text.splitlines() or [""]
-            text_width = max(
-                metrics.boundingRect(line).width() if line else 0 for line in lines
-            )
+            text_width = max(metrics.horizontalAdvance(line) for line in lines)
             line_height = max(
                 metrics.lineSpacing(),
                 annotation.font_size_pt
