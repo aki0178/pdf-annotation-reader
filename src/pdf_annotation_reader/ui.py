@@ -466,6 +466,16 @@ class Canvas(QWidget):
                 self.status_changed.emit("基準線が短すぎます。ドラッグして引き直してください")
                 self.update()
                 return
+            if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                snap = float(self.config.get("rotation.shift_snap_degrees", 15))
+                angle = math.degrees(
+                    math.atan2(line_b[1] - line_a[1], line_b[0] - line_a[0])
+                )
+                snapped = math.radians(snap_angle(angle, snap))
+                line_b = (
+                    line_a[0] + length * math.cos(snapped),
+                    line_a[1] + length * math.sin(snapped),
+                )
             # 作成しただけでは実行せず、Enter押下まで引き直し可能にする。
             self.reference_line = (line_a, line_b)
             self.pending_reference_line = (line_a, line_b)
