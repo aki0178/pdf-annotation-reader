@@ -279,10 +279,12 @@ class Canvas(QWidget):
             painter.setFont(font)
             painter.setPen(QColor(annotation.text_color))
             padding = float(self.config.get("annotation.text_padding_pt", 4))
-            text_rect = local.adjusted(padding, padding, -padding, -padding)
+            text_rect = local.adjusted(padding, 0, -padding, 0)
             painter.drawText(
                 text_rect,
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+                Qt.AlignmentFlag.AlignLeft
+                | Qt.AlignmentFlag.AlignVCenter
+                | Qt.TextFlag.TextWordWrap,
                 annotation.text,
             )
         painter.restore()
@@ -860,16 +862,13 @@ class Canvas(QWidget):
             metrics = QFontMetricsF(font)
             lines = annotation.text.splitlines() or [""]
             text_width = max(metrics.horizontalAdvance(line) for line in lines)
-            line_height = max(
-                metrics.lineSpacing(),
-                annotation.font_size_pt
-                * float(self.config.get("annotation.line_height_ratio", 1.25)),
-            )
+            line_height = metrics.lineSpacing()
             if self.config.get("annotation.fit_width", True):
                 annotation.rect.width = text_width + padding * 2 + annotation.border_width_pt * 2
             if self.config.get("annotation.fit_height", True):
+                text_height = metrics.height() + (len(lines) - 1) * line_height
                 annotation.rect.height = (
-                    len(lines) * line_height + padding * 2 + annotation.border_width_pt * 2
+                    text_height + padding + annotation.border_width_pt * 2
                 )
             annotation.dirty = True
         self.mark_changed()
