@@ -410,9 +410,7 @@ class Canvas(QWidget):
         was_selected = bool(annotation and annotation.id in self.selected_ids)
         if annotation:
             if modifiers & Qt.KeyboardModifier.ShiftModifier:
-                if annotation.id in self.selected_ids:
-                    self.selected_ids.remove(annotation.id)
-                else:
+                if annotation.id not in self.selected_ids:
                     self.selected_ids.add(annotation.id)
             elif annotation.id not in self.selected_ids:
                 self.selected_ids = {annotation.id}
@@ -529,14 +527,90 @@ class Canvas(QWidget):
             self.status_changed.emit(
                 f"{'Crossing' if crossing else 'Window'}選択: {len(found)}件"
             )
-        elif drag["type"] == "move" and not drag["moved"] and drag["was_selected"]:
-            self.edit_mode = "angle" if self.edit_mode == "size" else "size"
-            self.status_changed.emit(
-                "角度変更モード" if self.edit_mode == "angle" else "サイズ変更モード"
-            )
-            # クリックだけの場合は履歴を増やさない。
-            if self.history._undo:
-                self.history._undo.pop()
+        elif drag["type"] == "move":
+            dx = pdf_point[0] - drag["start_pdf"][0]
+            dy = pdf_point[1] - drag["start_pdf"][1]
+            if abs(dx) * self.zoom + abs(dy) * self.zoom < 3 and not drag["moved"]:
+                return
+            if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                if abs(dx) >= abs(dy):
+                    dy = 0.0
+                else:
+                    dx = 0.0
+            if (
+                modifiers & Qt.KeyboardModifier.ControlModifier
+                and not drag["copied"]
+            ):
+                clones = []
+                for original in drag["originals"].values():
+                    clone = copy.deepcopy(original)
+                    clone.id = __import__("uuid").uuid4().hex
+                    clone.source_xref = None
+                    clone.dirty = True
+                    clone.deleted = False
+                    clones.append(clone)
+                self.document.annotations.extend(clones)
+                drag["originals"] = {
+                    clone.id: copy.deepcopy(clone) for clone in clones
+                }
+                self.selected_ids = {clone.id for clone in clones}
+                drag["copied"] = True
+            by_id = {item.id: item for item in self.document.annotations}
+            for annotation_id, original in drag["originals"].items():
+                annotation = by_id.get(annotation_id)
+                if annotation is None:
+                    continue
+                annotation.rect.x = original.rect.x + dx
+                annotation.rect.y = original.rect.y + dy
+                annotation.points = [
+                    (x + dx, y + dy) for x, y in original.points
+                ]
+                annotation.dirty = True
+            drag["moved"] = True
+        elif drag["type"] in {"resize", "angle"}:
+            annotation = drag["annotation"]
+            original = drag["original"]
+            if drag["type"] == "angle":
+                center = original.rect.center
+                current_angle = math.degrees(
+                    math.atan2(pdf_point[1] - center[1], pdf_point[0] - center[0])
+                )
+                angle = original.angle_degrees + current_angle - drag["start_angle"]
+                snap = float(
+                    self.config.get(
+                        "rotation.shift_snap_degrees"
+                        if modifiers & Qt.KeyboardModifier.ShiftModifier
+                        else "rotation.snap_degrees",
+                        0,
+                    )
+                )
+                set_annotation_angle_about_center(annotation, snap_angle(angle, snap))
+            else:
+                # 回転している注釈でも、中心基準のローカル座標で辺を動かす。
+                center = original.rect.center
+                local = rotate_point(pdf_point, center, -original.angle_degrees)
+                start_local = rotate_point(
+                    drag["start_pdf"], center, -original.angle_degrees
+                )
+                dx = local[0] - start_local[0]
+                dy = local[1] - start_local[1]
+                rect = copy.deepcopy(original.rect)
+                handle = drag["handle"]
+                if "e" in handle:
+                    rect.width = max(5.0, original.rect.width + dx)
+                if "s" in handle:
+                    rect.height = max(5.0, original.rect.height + dy)
+                if "w" in handle:
+                    width = max(5.0, original.rect.width - dx)
+                    rect.x = original.rect.x2 - width
+                    rect.width = width
+                if "n" in handle:
+                    height = max(5.0, original.rect.height - dy)
+                    rect.y = original.rect.y2 - height
+                    rect.height = height
+                annotation.rect = rect
+            annotation.dirty = True
+            drag["moved"] = True
         self.mark_changed()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
@@ -553,6 +627,22 @@ class Canvas(QWidget):
                 self.edit_mode = "size"
                 self.status_changed.emit("選択を解除しました")
             self.mark_changed()
+        elif drag and drag.get("type") == "move" and not drag.get("moved"):
+            if self.history._undo:
+                self.history._undo.pop()
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                annotation = drag.get("annotation")
+                if annotation is not None and drag.get("was_selected"):
+                    self.selected_ids.discard(annotation.id)
+            elif drag.get("was_selected"):
+                self.edit_mode = "angle" if self.edit_mode == "size" else "size"
+                self.status_changed.emit(
+                    "角度変更モード" if self.edit_mode == "angle" else "サイズ変更モード"
+                )
+            self.mark_changed()
+        elif drag and drag.get("type") in {"resize", "angle"} and not drag.get("moved"):
+            if self.history._undo:
+                self.history._undo.pop()
         self.update()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
