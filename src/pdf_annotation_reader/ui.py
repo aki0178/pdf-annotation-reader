@@ -696,6 +696,8 @@ class Canvas(QWidget):
             return
         self.begin_change()
         mirror_annotations_across_line(selected, line_a, line_b, self.mirror_shape)
+        self.reference_line = None
+        self.pending_reference_line = None
         self.status_changed.emit(f"基準線ミラー移動: {len(selected)}件")
         self.mark_changed()
 
@@ -705,6 +707,8 @@ class Canvas(QWidget):
             return
         self.begin_change()
         point_symmetry_annotations(selected, center, self.mirror_shape)
+        self.reference_point = None
+        self.pending_reference_point = None
         self.status_changed.emit(f"点対称移動: {len(selected)}件")
         self.mark_changed()
 
@@ -739,6 +743,8 @@ class Canvas(QWidget):
         self.begin_change()
         move_group_center_to_point(selected, point)
         self.status_changed.emit(f"基準点へ移動: {len(selected)}件")
+        self.reference_point = None
+        self.pending_reference_point = None
         self.mark_changed()
 
     def _apply_align_to_line(
@@ -750,6 +756,8 @@ class Canvas(QWidget):
         self.begin_change()
         align_group_center_to_line(selected, line_a, line_b)
         self.status_changed.emit(f"基準線へ整列: {len(selected)}件")
+        self.reference_line = None
+        self.pending_reference_line = None
         self.mark_changed()
 
     def fit_selected_text(self) -> None:
