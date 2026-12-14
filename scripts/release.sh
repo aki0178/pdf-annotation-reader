@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euxo pipefail
+trap 'echo "::error::release.sh failed at line $LINENO: $BASH_COMMAND"' ERR
 
 cd "$(dirname "$0")/.."
 
