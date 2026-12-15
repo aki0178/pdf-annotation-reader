@@ -1341,16 +1341,21 @@ class TextResultsDialog(QDialog):
         self.setWindowTitle(title)
         self.resize(720, 520)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(f"{len(results)}件。複数選択できます。"))
+        layout.addWidget(
+            QLabel(f"{len(results)}件。複数選択できます。ダブルクリックで編集できます。")
+        )
         self.list_widget = QListWidget()
         self.list_widget.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         for index, item in enumerate(results):
-            label = item.text
-            if item.source == "ocr":
-                label += f"  （信頼度 {item.confidence:.0f}）"
-            list_item = QListWidgetItem(label)
+            list_item = QListWidgetItem(item.text)
             list_item.setData(Qt.ItemDataRole.UserRole, index)
+            list_item.setFlags(
+                list_item.flags() | Qt.ItemFlag.ItemIsEditable
+            )
+            if item.source == "ocr":
+                list_item.setToolTip(f"信頼度 {item.confidence:.0f}")
             self.list_widget.addItem(list_item)
+        self.list_widget.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.list_widget)
         options = QHBoxLayout()
         options.addWidget(QLabel("注釈の種類"))
@@ -1369,8 +1374,8 @@ class TextResultsDialog(QDialog):
         layout.addLayout(options)
         buttons = QHBoxLayout()
         for label, callback in [
-            ("選択を注釈として出力", self._output_annotations),
-            ("全件を注釈として出力", self._output_all),
+            ("選択を注釈として生成", self._output_annotations),
+            ("全件を注釈として生成", self._output_all),
             ("選択をコピー", self._copy_selected),
             ("透明テキスト層付きで書き出し", self._export_text_layer),
             ("閉じる", self.close),
@@ -1380,7 +1385,20 @@ class TextResultsDialog(QDialog):
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
+    def _on_item_changed(self, list_item: QListWidgetItem) -> None:
+        index = list_item.data(Qt.ItemDataRole.UserRole)
+        if index is not None:
+            self.results[index].text = list_item.text()
+
+    def _sync_edits(self) -> None:
+        for row in range(self.list_widget.count()):
+            list_item = self.list_widget.item(row)
+            index = list_item.data(Qt.ItemDataRole.UserRole)
+            if index is not None:
+                self.results[index].text = list_item.text()
+
     def _selected_results(self) -> list[OcrText]:
+        self._sync_edits()
         return [
             self.results[item.data(Qt.ItemDataRole.UserRole)]
             for item in self.list_widget.selectedItems()
@@ -1425,6 +1443,7 @@ class TextResultsDialog(QDialog):
         self._output(self._selected_results())
 
     def _output_all(self) -> None:
+        self._sync_edits()
         self._output(self.results)
 
     def _copy_selected(self) -> None:
@@ -1433,6 +1452,7 @@ class TextResultsDialog(QDialog):
             QApplication.clipboard().setText(text)
 
     def _export_text_layer(self) -> None:
+        self._sync_edits()
         if not self.window.document:
             return
         filename, _ = QFileDialog.getSaveFileName(
