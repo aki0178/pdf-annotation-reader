@@ -1454,29 +1454,38 @@ class TextResultsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(
             QLabel(
-                f"{len(results)}件。複数選択できます。"
-                "下の編集欄で改行できます（行ごとに別注釈になります）。"
+                f"{len(results)}件。その場で編集できます。Enterで改行"
+                "（行ごとに別注釈になります）。チェックで複数選択。"
             )
         )
-        self.list_widget = QListWidget()
-        self.list_widget.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        # 一覧そのものを編集可能にする。行ごとにチェック＋複数行テキスト。
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        rows_widget = QWidget()
+        rows_layout = QVBoxLayout(rows_widget)
+        rows_layout.setContentsMargins(4, 4, 4, 4)
+        self._row_checks: list[QCheckBox] = []
+        self._row_editors: list[QTextEdit] = []
         for index, item in enumerate(results):
-            list_item = QListWidgetItem(item.text.replace("\n", " ⏎ "))
-            list_item.setData(Qt.ItemDataRole.UserRole, index)
+            row = QHBoxLayout()
+            check = QCheckBox()
             if item.source == "ocr":
-                list_item.setToolTip(f"信頼度 {item.confidence:.0f}")
-            self.list_widget.addItem(list_item)
-        layout.addWidget(self.list_widget)
-        layout.addWidget(QLabel("選択中の文字を編集（Enterで改行）"))
-        self.editor = QTextEdit()
-        self.editor.setMaximumHeight(90)
-        self._editor_index: int | None = None
-        self._loading_editor = False
-        layout.addWidget(self.editor)
-        self.list_widget.currentItemChanged.connect(self._on_current_changed)
-        self.editor.textChanged.connect(self._on_editor_changed)
-        if results:
-            self.list_widget.setCurrentRow(0)
+                check.setToolTip(f"信頼度 {item.confidence:.0f}")
+            editor = QTextEdit()
+            editor.setPlainText(item.text)
+            editor.setTabChangesFocus(True)
+            self._fit_editor_height(editor)
+            editor.textChanged.connect(
+                lambda i=index, e=editor: self._on_row_changed(i, e)
+            )
+            row.addWidget(check)
+            row.addWidget(editor, 1)
+            rows_layout.addLayout(row)
+            self._row_checks.append(check)
+            self._row_editors.append(editor)
+        rows_layout.addStretch(1)
+        scroll.setWidget(rows_widget)
+        layout.addWidget(scroll, 1)
         options = QHBoxLayout()
         options.addWidget(QLabel("注釈の種類"))
         self.kind_combo = QComboBox()
@@ -1508,34 +1517,25 @@ class TextResultsDialog(QDialog):
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
-    def _on_current_changed(self, current, _previous) -> None:
-        if current is None:
-            self._editor_index = None
-            return
-        index = current.data(Qt.ItemDataRole.UserRole)
-        self._editor_index = index
-        self._loading_editor = True
-        self.editor.setPlainText(self.results[index].text)
-        self._loading_editor = False
+    @staticmethod
+    def _fit_editor_height(editor: QTextEdit) -> None:
+        lines = max(1, editor.toPlainText().count("\n") + 1)
+        editor.setFixedHeight(14 + lines * 22)
 
-    def _on_editor_changed(self) -> None:
-        if self._loading_editor or self._editor_index is None:
-            return
-        text = self.editor.toPlainText()
-        self.results[self._editor_index].text = text
-        list_item = self.list_widget.item(self._editor_index)
-        if list_item is not None:
-            list_item.setText(text.replace("\n", " ⏎ "))
+    def _on_row_changed(self, index: int, editor: QTextEdit) -> None:
+        self.results[index].text = editor.toPlainText()
+        self._fit_editor_height(editor)
 
     def _sync_edits(self) -> None:
-        # 編集はダイアログで即時反映済み。互換のため残す。
-        return
+        for index, editor in enumerate(self._row_editors):
+            self.results[index].text = editor.toPlainText()
 
     def _selected_results(self) -> list[OcrText]:
         self._sync_edits()
         return [
-            self.results[item.data(Qt.ItemDataRole.UserRole)]
-            for item in self.list_widget.selectedItems()
+            self.results[index]
+            for index, check in enumerate(self._row_checks)
+            if check.isChecked()
         ]
 
     def _output(self, results: list[OcrText]) -> None:
