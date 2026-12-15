@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import math
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -89,6 +90,7 @@ class Canvas(QWidget):
         self.pending_rectangle: dict | None = None
         self._page_pixmap: QPixmap | None = None
         self._font_cache: dict[tuple[str, int], QFont] = {}
+        self._perf: dict | None = None
         self._drag: dict | None = None
         self.setMinimumSize(700, 900)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -182,6 +184,46 @@ class Canvas(QWidget):
             (point.y() - self.margin) / self.zoom,
         )
 
+    def _perf_start(self, label: str) -> None:
+        self._perf = {"label": label, "start": time.perf_counter(), "marks": []}
+
+    def _perf_mark(self, name: str) -> None:
+        if self._perf is not None:
+            self._perf["marks"].append((name, time.perf_counter()))
+
+    def _perf_finish_paint(self, exposed_width: int, exposed_height: int) -> None:
+        if self._perf is None:
+            return
+        perf = self._perf
+        self._perf = None
+        now = time.perf_counter()
+        parts = []
+        previous = perf["start"]
+        for name, stamp in perf["marks"]:
+            parts.append(f"{name} {(stamp - previous) * 1000:.0f}ms")
+            previous = stamp
+        parts.append(f"描画 {(now - previous) * 1000:.0f}ms")
+        total = (now - perf["start"]) * 1000
+        annotation_count = len(self.document.annotations) if self.document else 0
+        pixmap_size = (
+            f"{self._page_pixmap.width()}x{self._page_pixmap.height()}"
+            if self._page_pixmap
+            else "-"
+        )
+        message = (
+            f"計測 {perf['label']}: 合計 {total:.0f}ms / "
+            + " / ".join(parts)
+            + f" / 注釈{annotation_count}件 / ページ画像 {pixmap_size}"
+            + f" / 再描画 {exposed_width}x{exposed_height}"
+            + f" / キャンバス {self.width()}x{self.height()}"
+        )
+        self.status_changed.emit(message)
+        try:
+            with open("perf.log", "a", encoding="utf-8") as log:
+                log.write(message + "\n")
+        except OSError:
+            pass
+
     def begin_change(self) -> None:
         if self.document:
             self.history.push(self.document.annotations)
@@ -212,6 +254,7 @@ class Canvas(QWidget):
         self.selection_changed.emit()
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        paint_started = time.perf_counter()
         painter = QPainter(self)
         painter.fillRect(event.rect(), QColor("#E5E7EB"))
         if not self.document or not self._page_pixmap:
@@ -311,6 +354,15 @@ class Canvas(QWidget):
             painter.drawRect(QRectF(start, current).normalized())
             label = "Crossing" if crossing else "Window"
             painter.drawText(current + QPointF(8, -8), label)
+        painter.end()
+        if self._perf is not None:
+            self._perf_finish_paint(event.rect().width(), event.rect().height())
+        elif time.perf_counter() - paint_started > 0.5:
+            self.status_changed.emit(
+                f"計測 描画のみ {(time.perf_counter() - paint_started) * 1000:.0f}ms"
+                f" / 再描画 {event.rect().width()}x{event.rect().height()}"
+                f" / キャンバス {self.width()}x{self.height()}"
+            )
 
     def _draw_annotation(self, painter: QPainter, annotation: Annotation) -> None:
         rect = annotation.rect
@@ -446,16 +498,20 @@ class Canvas(QWidget):
             self.pending_kind = None
             text, ok = QInputDialog.getMultiLineText(self, "注釈テキスト", "テキスト", "")
             if ok:
+                self._perf_start("テキスト生成")
                 width = float(self.config.get("annotation.new_width_pt", 180))
                 height = float(self.config.get("annotation.new_height_pt", 48))
                 rect = Rect(pdf_point[0], pdf_point[1], width, height)
                 self.begin_change()
+                self._perf_mark("履歴保存")
                 annotation = self.service.create(self.page_index, kind, rect, text)
                 annotation.layer = self.document.layers.active_layer
                 self.document.annotations.append(annotation)
                 self.selected_ids = {annotation.id}
                 self.edit_mode = "size"
+                self._perf_mark("注釈生成")
                 self.mark_changed(annotation.rect)
+                self._perf_mark("一覧・クイック編集更新")
             return
         if self.pending_kind:
             self._drag = {
