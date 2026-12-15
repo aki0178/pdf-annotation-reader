@@ -33,6 +33,8 @@ def annotation_corners(annotation: Annotation) -> list[tuple[float, float]]:
 
 
 def annotation_bounds(annotation: Annotation) -> Rect:
+    if not annotation.angle_degrees and not annotation.points:
+        return annotation.rect
     corners = annotation_corners(annotation)
     xs = [point[0] for point in corners]
     ys = [point[1] for point in corners]

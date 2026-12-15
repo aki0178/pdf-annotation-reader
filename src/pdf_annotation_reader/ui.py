@@ -186,7 +186,9 @@ class Canvas(QWidget):
         if self.document:
             self.history.push(self.document.annotations)
 
-    def mark_changed(self, dirty_pdf_rect: Rect | None = None) -> None:
+    def mark_changed(
+        self, dirty_pdf_rect: Rect | None = None, *, refresh_list: bool = True
+    ) -> None:
         if dirty_pdf_rect is None:
             self.update()
         else:
@@ -205,7 +207,8 @@ class Canvas(QWidget):
                 max(1, int(bottom_right.x() - top_left.x())),
                 max(1, int(bottom_right.y() - top_left.y())),
             )
-        self.annotations_changed.emit()
+        if refresh_list:
+            self.annotations_changed.emit()
         self.selection_changed.emit()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -221,9 +224,10 @@ class Canvas(QWidget):
             info.width_pt * self.zoom,
             info.height_pt * self.zoom,
         )
-        painter.fillRect(page_rect, Qt.GlobalColor.white)
-        # 再描画が必要な範囲だけを転送する。
+        # 再描画が必要な範囲だけを塗り、転送する。
         exposed = QRectF(event.rect()).intersected(page_rect)
+        if not exposed.isEmpty():
+            painter.fillRect(exposed, Qt.GlobalColor.white)
         if not exposed.isEmpty():
             source = QRectF(
                 exposed.x() - page_rect.x(),
@@ -239,14 +243,15 @@ class Canvas(QWidget):
             event.rect().width() / max(self.zoom, 0.01),
             event.rect().height() / max(self.zoom, 0.01),
         )
-        for annotation in self.current_annotations():
+        annotations = self.current_annotations()
+        for annotation in annotations:
             if annotation_bounds(annotation).intersects(exposed_pdf):
                 self._draw_annotation(painter, annotation)
-        selected = self.selected_annotations()
-        if selected:
-            for annotation in selected:
-                if annotation_bounds(annotation).intersects(exposed_pdf):
-                    self._draw_selection(painter, annotation)
+        for annotation in annotations:
+            if annotation.id in self.selected_ids and annotation_bounds(
+                annotation
+            ).intersects(exposed_pdf):
+                self._draw_selection(painter, annotation)
         if self.reference_line:
             painter.save()
             painter.setPen(QPen(QColor("#DC2626"), 1.5, Qt.PenStyle.DashLine))
@@ -269,6 +274,18 @@ class Canvas(QWidget):
             painter.setBrush(QColor("#DC2626"))
             painter.drawEllipse(self._drag["start_screen"], 3.5, 3.5)
             painter.drawEllipse(self._drag["current_screen"], 3.5, 3.5)
+            painter.restore()
+        if self._drag and self._drag.get("type") == "create":
+            painter.save()
+            painter.setPen(QPen(QColor("#2563EB"), 1.5, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            preview = QRectF(
+                self._drag["start_screen"], self._drag["current_screen"]
+            ).normalized()
+            if self._drag.get("kind") == "ellipse":
+                painter.drawEllipse(preview)
+            else:
+                painter.drawRect(preview)
             painter.restore()
         rectangle = self.pending_rectangle or (
             self._drag if self._drag and self._drag.get("type") == "rectangle" else None
@@ -583,7 +600,7 @@ class Canvas(QWidget):
                 self.screen_to_pdf(event.position()),
                 event.position(),
             )
-            self.mark_changed()
+            self.mark_changed(refresh_list=False)
             return
         if not self._drag or not self.document:
             return
@@ -620,30 +637,9 @@ class Canvas(QWidget):
             self.update()
             return
         if drag["type"] == "create":
-            start = drag["start_pdf"]
-            current = drag["current_pdf"]
-            width = abs(current[0] - start[0])
-            height = abs(current[1] - start[1])
-            if width < 5:
-                width = float(self.config.get("annotation.new_width_pt", 180))
-            if height < 5:
-                height = float(self.config.get("annotation.new_height_pt", 48))
-            rect = Rect(min(start[0], current[0]), min(start[1], current[1]), width, height)
-            text = ""
-            if drag["kind"] in {"text", "textbox"}:
-                text, ok = QInputDialog.getMultiLineText(self, "注釈テキスト", "テキスト", "")
-                if not ok:
-                    self.pending_kind = None
-                    self.update()
-                    return
-            self.begin_change()
-            annotation = self.service.create(self.page_index, drag["kind"], rect, text)
-            annotation.layer = self.document.layers.active_layer
-            self.document.annotations.append(annotation)
-            self.selected_ids = {annotation.id}
-            self.edit_mode = "size"
-            self.pending_kind = None
-            self.mark_changed(annotation.rect)
+            # ドラッグ中はプレビューだけ。注釈生成はマウスを離したときに1回だけ行う。
+            # 以前はmouseMoveのたびに注釈を生成していた。
+            self.update()
             return
         if drag["type"] == "rectangle":
             start = drag["start_pdf"]
@@ -764,14 +760,48 @@ class Canvas(QWidget):
             if not drag["moved"]:
                 self.editing_started.emit()
             drag["moved"] = True
-        self.mark_changed()
+        self.mark_changed(refresh_list=False)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.MouseButton.LeftButton:
             return
         drag = self._drag
         self._drag = None
-        if drag and drag.get("type") == "rectangle":
+        if drag and drag.get("type") == "create" and self.document:
+            start = drag["start_pdf"]
+            current = drag["current_pdf"]
+            width = abs(current[0] - start[0])
+            height = abs(current[1] - start[1])
+            if width < 5:
+                width = float(self.config.get("annotation.new_width_pt", 180))
+            if height < 5:
+                height = float(self.config.get("annotation.new_height_pt", 48))
+            rect = Rect(
+                min(start[0], current[0]), min(start[1], current[1]), width, height
+            )
+            text = ""
+            if drag["kind"] in {"text", "textbox"}:
+                text, ok = QInputDialog.getMultiLineText(
+                    self, "注釈テキスト", "テキスト", ""
+                )
+                if not ok:
+                    self.pending_kind = None
+                    self.update()
+                    return
+            self.begin_change()
+            annotation = self.service.create(
+                self.page_index, drag["kind"], rect, text
+            )
+            annotation.layer = self.document.layers.active_layer
+            self.document.annotations.append(annotation)
+            self.selected_ids = {annotation.id}
+            self.edit_mode = "size"
+            self.pending_kind = None
+            self.mark_changed(annotation.rect)
+        elif drag and drag.get("type") in {"move", "resize", "angle"} and drag.get("moved"):
+            self.annotations_changed.emit()
+            self.update()
+        elif drag and drag.get("type") == "rectangle":
             distance = (
                 event.position() - drag["start_screen"]
             ).manhattanLength()
@@ -1679,6 +1709,13 @@ class MainWindow(QMainWindow):
         self._update_page_label()
 
     def _refresh_annotation_list(self) -> None:
+        self.annotation_list.setUpdatesEnabled(False)
+        try:
+            self._refresh_annotation_list_inner()
+        finally:
+            self.annotation_list.setUpdatesEnabled(True)
+
+    def _refresh_annotation_list_inner(self) -> None:
         self.annotation_list.clear()
         if not self.document:
             return
