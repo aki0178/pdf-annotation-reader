@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -1407,6 +1408,60 @@ class Canvas(QWidget):
         super().keyPressEvent(event)
 
 
+OFFICE_THEME_COLORS = [
+    "#FFFFFF", "#000000", "#E7E6E6", "#44546A", "#4472C4",
+    "#ED7D31", "#A5A5A5", "#FFC000", "#5B9BD5", "#70AD47",
+]
+OFFICE_STANDARD_COLORS = [
+    "#C00000", "#FF0000", "#FFC000", "#FFFF00", "#92D050",
+    "#00B050", "#00B0F0", "#0070C0", "#002060", "#7030A0",
+]
+
+
+class ColorPalettePopup(QFrame):
+    """Office風カラーパレット。テーマ色・標準色・その他の色。"""
+
+    def __init__(self, parent, on_color, allow_no_fill=False, on_no_fill=None):
+        super().__init__(parent, Qt.WindowType.Popup)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setStyleSheet("QFrame { background: white; border: 1px solid #9CA3AF; }")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        if allow_no_fill:
+            no_fill = QPushButton("塗りつぶしなし")
+            no_fill.clicked.connect(lambda: (on_no_fill(), self.close()))
+            layout.addWidget(no_fill)
+        layout.addWidget(QLabel("テーマの色"))
+        layout.addLayout(self._grid(OFFICE_THEME_COLORS, on_color))
+        layout.addWidget(QLabel("標準の色"))
+        layout.addLayout(self._grid(OFFICE_STANDARD_COLORS, on_color))
+        custom = QPushButton("その他の色...")
+        custom.clicked.connect(lambda: self._custom(on_color))
+        layout.addWidget(custom)
+
+    def _grid(self, colors, on_color):
+        grid = QGridLayout()
+        grid.setSpacing(2)
+        for index, color in enumerate(colors):
+            button = QPushButton()
+            button.setFixedSize(20, 20)
+            button.setToolTip(color)
+            button.setStyleSheet(
+                f"background: {color}; border: 1px solid #9CA3AF;"
+            )
+            button.clicked.connect(
+                lambda _checked=False, c=color: (on_color(c), self.close())
+            )
+            grid.addWidget(button, index // 10, index % 10)
+        return grid
+
+    def _custom(self, on_color):
+        color = QColorDialog.getColor(QColor("#FFFFFF"), self)
+        if color.isValid():
+            on_color(color.name().upper())
+        self.close()
+
+
 class QuickEditPanel(QFrame):
     def __init__(self, canvas: Canvas, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1424,7 +1479,7 @@ class QuickEditPanel(QFrame):
         layout.addWidget(QLabel("文字"))
         layout.addWidget(self.font_size)
         self.text_color_button = QPushButton("文字色")
-        self.background_button = QPushButton("背景")
+        self.background_button = QPushButton("塗りつぶし")
         self.border_color_button = QPushButton("枠線")
         self.text_color_button.clicked.connect(lambda: self._choose_color("text_color"))
         self.background_button.clicked.connect(lambda: self._choose_color("background_color"))
@@ -1500,9 +1555,35 @@ class QuickEditPanel(QFrame):
         selected = self.canvas.selected_annotations()
         if not selected:
             return
-        color = QColorDialog.getColor(QColor(getattr(selected[0], field)), self)
-        if color.isValid():
-            self._apply(lambda annotation: setattr(annotation, field, color.name().upper()))
+
+        def apply_color(color: str) -> None:
+            def update(annotation) -> None:
+                setattr(annotation, field, color)
+                if field == "background_color":
+                    annotation.background_transparent = False
+
+            self._apply(update)
+
+        def apply_no_fill() -> None:
+            self._apply(
+                lambda annotation: setattr(
+                    annotation, "background_transparent", True
+                )
+            )
+
+        button = {
+            "text_color": self.text_color_button,
+            "background_color": self.background_button,
+            "border_color": self.border_color_button,
+        }[field]
+        popup = ColorPalettePopup(
+            self,
+            apply_color,
+            allow_no_fill=field == "background_color",
+            on_no_fill=apply_no_fill,
+        )
+        popup.move(button.mapToGlobal(button.rect().bottomLeft()))
+        popup.show()
 
 
 class TextResultsDialog(QDialog):
