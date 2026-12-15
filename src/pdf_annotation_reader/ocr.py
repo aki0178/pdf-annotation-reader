@@ -98,7 +98,23 @@ class OcrService:
                 }
             )
         results: list[OcrText] = []
+        split_gap_px = float(self.config.get("ocr.split_gap_pt", 24.0)) / scale
+        split_lines: list[list[dict]] = []
         for words in lines.values():
+            ordered = sorted(words, key=lambda word: word["left"])
+            group: list[dict] = []
+            for word in ordered:
+                if group:
+                    previous = group[-1]
+                    gap = word["left"] - previous["right"]
+                    height = max(1.0, previous["bottom"] - previous["top"])
+                    if gap > max(split_gap_px, height * 1.5):
+                        split_lines.append(group)
+                        group = []
+                group.append(word)
+            if group:
+                split_lines.append(group)
+        for words in split_lines:
             if all(word["text"].isascii() for word in words):
                 text = " ".join(word["text"] for word in words)
             else:

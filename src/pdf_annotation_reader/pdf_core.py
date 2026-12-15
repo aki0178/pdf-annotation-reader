@@ -341,18 +341,38 @@ class PdfDocument:
             if block.get("type") != 0:
                 continue
             for line in block.get("lines", []):
-                text = "".join(span.get("text", "") for span in line.get("spans", [])).strip()
-                if not text:
-                    continue
-                x0, y0, x1, y1 = line["bbox"]
-                results.append(
-                    OcrText(
-                        text=text,
-                        rect=Rect(x0, y0, max(1.0, x1 - x0), max(1.0, y1 - y0)),
-                        confidence=100.0,
-                        source="text_layer",
+                # 同じ行でも離れた場所にある文字は別テキストに分ける。
+                split_gap = float(self.config.get("ocr.split_gap_pt", 24.0))
+                groups: list[list[dict]] = []
+                for span in line.get("spans", []):
+                    if not span.get("text", "").strip():
+                        continue
+                    if groups:
+                        previous = groups[-1][-1]
+                        gap = span["bbox"][0] - previous["bbox"][2]
+                        height = max(
+                            1.0, previous["bbox"][3] - previous["bbox"][1]
+                        )
+                        if gap <= max(split_gap, height * 1.5):
+                            groups[-1].append(span)
+                            continue
+                    groups.append([span])
+                for group in groups:
+                    text = "".join(span.get("text", "") for span in group).strip()
+                    if not text:
+                        continue
+                    x0 = min(span["bbox"][0] for span in group)
+                    y0 = min(span["bbox"][1] for span in group)
+                    x1 = max(span["bbox"][2] for span in group)
+                    y1 = max(span["bbox"][3] for span in group)
+                    results.append(
+                        OcrText(
+                            text=text,
+                            rect=Rect(x0, y0, max(1.0, x1 - x0), max(1.0, y1 - y0)),
+                            confidence=100.0,
+                            source="text_layer",
+                        )
                     )
-                )
         return results
 
     def ocr_page(self, page_index: int) -> list[OcrText]:

@@ -121,6 +121,8 @@ warn_existing_text_layer = true
 annotation_direction = "right"
 # advanced: OCR対象と注釈の間隔（pt）。
 annotation_gap_pt = 8.0
+# advanced: 同じ行でもこの距離（pt）以上離れた文字は別テキストとして分ける。
+split_gap_pt = 24.0
 
 [shape_detection]
 # basic: 二値化方式。auto / manual / adaptive / color_distance。
