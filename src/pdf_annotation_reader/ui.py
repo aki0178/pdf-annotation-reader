@@ -445,14 +445,35 @@ class Canvas(QWidget):
             painter.setFont(font)
             painter.setPen(QColor(annotation.text_color))
             padding = float(self.config.get("annotation.text_padding_pt", 4))
-            text_rect = local.adjusted(padding, 0, -padding, 0)
-            painter.drawText(
-                text_rect,
-                Qt.AlignmentFlag.AlignLeft
-                | Qt.AlignmentFlag.AlignVCenter
-                | Qt.TextFlag.TextWordWrap,
-                annotation.text,
-            )
+            metrics = QFontMetricsF(font)
+            lines = annotation.text.splitlines() or [""]
+            available_width = max(1.0, local.width() - padding * 2)
+            if any(
+                metrics.horizontalAdvance(line) > available_width for line in lines
+            ):
+                text_rect = local.adjusted(padding, 0, -padding, 0)
+                painter.drawText(
+                    text_rect,
+                    Qt.AlignmentFlag.AlignLeft
+                    | Qt.AlignmentFlag.AlignVCenter
+                    | Qt.TextFlag.TextWordWrap,
+                    annotation.text,
+                )
+            else:
+                # フォントのascent/descentではなく、実際の字形の上下で中央に置く。
+                # 「aaa」のような小文字だけでも上が空きすぎない。
+                tight_rects = [metrics.tightBoundingRect(line or " ") for line in lines]
+                line_gap = max(0.0, metrics.leading())
+                total_height = sum(rect.height() for rect in tight_rects) + line_gap * (
+                    len(lines) - 1
+                )
+                y = local.center().y() - total_height / 2
+                for line, tight in zip(lines, tight_rects):
+                    baseline = y - tight.y()
+                    painter.drawText(
+                        QPointF(local.x() + padding - tight.x(), baseline), line
+                    )
+                    y += tight.height() + line_gap
         painter.restore()
 
     def _handle_points(self, annotation: Annotation) -> dict[str, QPointF]:
@@ -1056,9 +1077,11 @@ class Canvas(QWidget):
             if self.config.get("annotation.fit_width", True):
                 annotation.rect.width = text_width + padding * 2 + annotation.border_width_pt * 2
             if self.config.get("annotation.fit_height", True):
-                text_height = metrics.height() + (len(lines) - 1) * line_height
+                tight_height = sum(
+                    metrics.tightBoundingRect(line or " ").height() for line in lines
+                ) + max(0.0, metrics.leading()) * (len(lines) - 1)
                 annotation.rect.height = (
-                    text_height + padding + annotation.border_width_pt * 2
+                    tight_height + padding + annotation.border_width_pt * 2
                 )
             annotation.dirty = True
         self.mark_changed()
