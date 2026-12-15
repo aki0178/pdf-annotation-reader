@@ -1453,20 +1453,20 @@ class TextResultsDialog(QDialog):
         self.resize(720, 520)
         layout = QVBoxLayout(self)
         layout.addWidget(
-            QLabel(f"{len(results)}件。複数選択できます。ダブルクリックで編集できます。")
+            QLabel(
+                f"{len(results)}件。複数選択できます。"
+                "ダブルクリックで編集（改行すると別注釈になります）。"
+            )
         )
         self.list_widget = QListWidget()
         self.list_widget.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         for index, item in enumerate(results):
-            list_item = QListWidgetItem(item.text)
+            list_item = QListWidgetItem(item.text.replace("\n", " ⏎ "))
             list_item.setData(Qt.ItemDataRole.UserRole, index)
-            list_item.setFlags(
-                list_item.flags() | Qt.ItemFlag.ItemIsEditable
-            )
             if item.source == "ocr":
                 list_item.setToolTip(f"信頼度 {item.confidence:.0f}")
             self.list_widget.addItem(list_item)
-        self.list_widget.itemChanged.connect(self._on_item_changed)
+        self.list_widget.itemDoubleClicked.connect(self._edit_item)
         layout.addWidget(self.list_widget)
         options = QHBoxLayout()
         options.addWidget(QLabel("注釈の種類"))
@@ -1496,17 +1496,36 @@ class TextResultsDialog(QDialog):
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
-    def _on_item_changed(self, list_item: QListWidgetItem) -> None:
+    def _edit_item(self, list_item: QListWidgetItem) -> None:
         index = list_item.data(Qt.ItemDataRole.UserRole)
-        if index is not None:
-            self.results[index].text = list_item.text()
+        if index is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("抽出結果を編集")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(
+            QLabel("改行すると、行ごとに別な注釈として出力されます。Ctrl+Enterで決定")
+        )
+        editor = QTextEdit()
+        editor.setPlainText(self.results[index].text)
+        layout.addWidget(editor)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        shortcut = QShortcut(QKeySequence("Ctrl+Return"), dialog)
+        shortcut.activated.connect(dialog.accept)
+        editor.setFocus()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.results[index].text = editor.toPlainText()
+            list_item.setText(self.results[index].text.replace("\n", " ⏎ "))
 
     def _sync_edits(self) -> None:
-        for row in range(self.list_widget.count()):
-            list_item = self.list_widget.item(row)
-            index = list_item.data(Qt.ItemDataRole.UserRole)
-            if index is not None:
-                self.results[index].text = list_item.text()
+        # 編集はダイアログで即時反映済み。互換のため残す。
+        return
 
     def _selected_results(self) -> list[OcrText]:
         self._sync_edits()
@@ -1527,23 +1546,29 @@ class TextResultsDialog(QDialog):
         created = []
         self.window.document.layers.ensure("OCR")
         for item in results:
-            if direction == "right":
-                x, y = item.rect.x2 + gap, item.rect.y
-            elif direction == "below":
-                x, y = item.rect.x, item.rect.y2 + gap
-            elif direction == "left":
-                x, y = item.rect.x - gap - width, item.rect.y
-            else:
-                x, y = item.rect.x, item.rect.y - gap - height
-            annotation = canvas.service.create(
-                canvas.page_index,
-                self.kind_combo.currentText(),
-                Rect(max(0.0, x), max(0.0, y), width, height),
-                item.text,
-            )
-            annotation.layer = "OCR"
-            self.window.document.annotations.append(annotation)
-            created.append(annotation)
+            # 改行されたら、行ごとに別な注釈として出力する。
+            lines = [line for line in item.text.splitlines() if line.strip()]
+            if not lines:
+                lines = [item.text]
+            for line_index, line in enumerate(lines):
+                offset_y = line_index * (height + gap)
+                if direction == "right":
+                    x, y = item.rect.x2 + gap, item.rect.y + offset_y
+                elif direction == "below":
+                    x, y = item.rect.x, item.rect.y2 + gap + offset_y
+                elif direction == "left":
+                    x, y = item.rect.x - gap - width, item.rect.y + offset_y
+                else:
+                    x, y = item.rect.x, item.rect.y - gap - height + offset_y
+                annotation = canvas.service.create(
+                    canvas.page_index,
+                    self.kind_combo.currentText(),
+                    Rect(max(0.0, x), max(0.0, y), width, height),
+                    line,
+                )
+                annotation.layer = "OCR"
+                self.window.document.annotations.append(annotation)
+                created.append(annotation)
         canvas.selected_ids = {annotation.id for annotation in created}
         canvas.mark_changed()
         self.window._refresh_annotation_list()
