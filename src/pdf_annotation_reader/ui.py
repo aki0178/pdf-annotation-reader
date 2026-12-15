@@ -88,6 +88,7 @@ class Canvas(QWidget):
         self.clipboard: list[Annotation] = []
         self.pending_rectangle: dict | None = None
         self._page_pixmap: QPixmap | None = None
+        self._font_cache: dict[tuple[str, int], QFont] = {}
         self._drag: dict | None = None
         self.setMinimumSize(700, 900)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -109,8 +110,22 @@ class Canvas(QWidget):
         if self.document:
             png = self.document.render_page_png(self.page_index, self.zoom)
             image = QImage.fromData(png)
-            self._page_pixmap = QPixmap.fromImage(image)
             info = self.document.page_info(self.page_index)
+            # 表示サイズへ一度だけ縮小してキャッシュする。再描画のたびに
+            # 高解像度ページ画像全体を拡大縮小すると、大きな図面で数秒かかる。
+            display_size = image.size()
+            display_size.scale(
+                max(1, round(info.width_pt * self.zoom)),
+                max(1, round(info.height_pt * self.zoom)),
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+            )
+            self._page_pixmap = QPixmap.fromImage(
+                image.scaled(
+                    display_size,
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
             self.setMinimumSize(
                 int(info.width_pt * self.zoom + self.margin * 2),
                 int(info.height_pt * self.zoom + self.margin * 2),
@@ -190,7 +205,16 @@ class Canvas(QWidget):
             info.height_pt * self.zoom,
         )
         painter.fillRect(page_rect, Qt.GlobalColor.white)
-        painter.drawPixmap(page_rect, self._page_pixmap, QRectF(self._page_pixmap.rect()))
+        # 再描画が必要な範囲だけを転送する。
+        exposed = QRectF(event.rect()).intersected(page_rect)
+        if not exposed.isEmpty():
+            source = QRectF(
+                exposed.x() - page_rect.x(),
+                exposed.y() - page_rect.y(),
+                exposed.width(),
+                exposed.height(),
+            )
+            painter.drawPixmap(exposed, self._page_pixmap, source)
         painter.setPen(QPen(QColor("#9CA3AF"), 1))
         painter.drawRect(page_rect)
         for annotation in self.current_annotations():
@@ -281,9 +305,13 @@ class Canvas(QWidget):
         elif annotation.kind != "text" or annotation.border_style != "none" or not annotation.background_transparent:
             painter.drawRect(local)
         if annotation.kind in {"text", "textbox"}:
-            font = QFont(annotation.font_family)
-            # ローカル座標はpt単位なので、文字もptをピクセル数として扱う。
-            font.setPixelSize(max(1, round(annotation.font_size_pt)))
+            font_key = (annotation.font_family, max(1, round(annotation.font_size_pt)))
+            font = self._font_cache.get(font_key)
+            if font is None:
+                font = QFont(annotation.font_family)
+                # ローカル座標はpt単位なので、文字もptをピクセル数として扱う。
+                font.setPixelSize(font_key[1])
+                self._font_cache[font_key] = font
             painter.setFont(font)
             painter.setPen(QColor(annotation.text_color))
             padding = float(self.config.get("annotation.text_padding_pt", 4))
@@ -387,7 +415,6 @@ class Canvas(QWidget):
                 self.selected_ids = {annotation.id}
                 self.edit_mode = "size"
                 self.mark_changed()
-            self.update()
             return
         if self.pending_kind:
             self._drag = {
