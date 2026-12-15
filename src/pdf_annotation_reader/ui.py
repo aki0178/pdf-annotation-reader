@@ -121,6 +121,7 @@ class Canvas(QWidget):
         self.edit_mode = "size"  # size / angle
         self.pending_kind: str | None = None
         self.pending_shape_fit: str | None = None
+        self._shape_preview: list = []
         self.transform_mode: str | None = None
         self.transform_points: list[tuple[float, float]] = []
         self.mirror_shape = True
@@ -376,6 +377,14 @@ class Canvas(QWidget):
             ).intersects(exposed_pdf):
                 self._draw_selection(painter, annotation)
         self._paint_marks.append(("選択描画", time.perf_counter()))
+        for candidate in self._shape_preview:
+            painter.save()
+            painter.setPen(QPen(QColor("#DC2626"), 1.5, Qt.PenStyle.DashLine))
+            painter.setBrush(QColor(220, 38, 38, 30))
+            top_left = self.pdf_to_screen(candidate.rect.x, candidate.rect.y)
+            bottom_right = self.pdf_to_screen(candidate.rect.x2, candidate.rect.y2)
+            painter.drawRect(QRectF(top_left, bottom_right))
+            painter.restore()
         if self.reference_line:
             painter.save()
             painter.setPen(QPen(QColor("#DC2626"), 1.5, Qt.PenStyle.DashLine))
@@ -1008,51 +1017,21 @@ class Canvas(QWidget):
         if drag and drag.get("type") == "shape_fit" and self.document:
             start = drag["start_pdf"]
             current = self.screen_to_pdf(event.position())
-            if abs(current[0] - start[0]) < 5 and abs(current[1] - start[1]) < 5:
-                # クリック指定: 周囲を探索範囲にする。
-                region = Rect(start[0] - 100, start[1] - 100, 200, 200)
-            else:
-                region = Rect(
-                    min(start[0], current[0]),
-                    min(start[1], current[1]),
-                    abs(current[0] - start[0]),
-                    abs(current[1] - start[1]),
+            if abs(current[0] - start[0]) < 5 or abs(current[1] - start[1]) < 5:
+                self.status_changed.emit(
+                    "範囲をドラッグで指定してください。全体は「全体を選択」ボタン"
                 )
+                self.update()
+                return
+            region = Rect(
+                min(start[0], current[0]),
+                min(start[1], current[1]),
+                abs(current[0] - start[0]),
+                abs(current[1] - start[1]),
+            )
+            kind = drag["kind"]
             self.pending_shape_fit = None
-            try:
-                candidates = ShapeDetectionService(self.config).detect(
-                    self.document.doc[self.page_index], region
-                )
-            except Exception as error:
-                self.status_changed.emit(f"図形検出に失敗しました: {error}")
-                self.update()
-                return
-            if not candidates:
-                self.status_changed.emit("図形を検出できませんでした")
-                self.update()
-                return
-            # クリック点を含む候補を優先し、なければ最大候補を使う。
-            chosen = next(
-                (
-                    candidate
-                    for candidate in candidates
-                    if candidate.rect.contains(start[0], start[1])
-                ),
-                candidates[0],
-            )
-            self.begin_change()
-            self.document.layers.ensure("図形")
-            annotation = self.service.create(
-                self.page_index, drag["kind"], chosen.rect, ""
-            )
-            annotation.layer = "図形"
-            self.document.annotations.append(annotation)
-            self.selected_ids = {annotation.id}
-            self.edit_mode = "size"
-            self.status_changed.emit(
-                f"図形追従: {chosen.rect.width:.0f}x{chosen.rect.height:.0f}pt にフィット"
-            )
-            self.mark_changed(annotation.rect)
+            self.run_shape_fit(region, kind)
         elif drag and drag.get("type") == "create" and self.document:
             start = drag["start_pdf"]
             current = drag["current_pdf"]
@@ -1124,6 +1103,83 @@ class Canvas(QWidget):
                 annotation.dirty = True
                 self.selected_ids = {annotation.id}
                 self.mark_changed(annotation.rect)
+
+    def run_shape_fit(self, region: Rect, kind: str) -> None:
+        if not self.document:
+            return
+        try:
+            candidates = ShapeDetectionService(self.config).detect(
+                self.document.doc[self.page_index], region
+            )
+        except Exception as error:
+            self.status_changed.emit(f"図形検出に失敗しました: {error}")
+            return
+        if not candidates:
+            self.status_changed.emit("図形を検出できませんでした")
+            return
+        # プレビュー表示してから、選んで実行する。
+        self._shape_preview = candidates
+        self.repaint()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("図形追従プレビュー")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(
+            QLabel(f"{len(candidates)}件検出。赤い破線が候補です。選んで実行してください。")
+        )
+        list_widget = QListWidget()
+        list_widget.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        for index, candidate in enumerate(candidates):
+            rect = candidate.rect
+            list_widget.addItem(
+                f"{index + 1}. {rect.width:.0f}x{rect.height:.0f}pt "
+                f"位置({rect.x:.0f}, {rect.y:.0f})"
+            )
+        list_widget.setCurrentRow(0)
+        layout.addWidget(list_widget)
+        buttons = QHBoxLayout()
+        chosen: list[int] = []
+
+        def execute_selected() -> None:
+            chosen.extend(
+                item.row() for item in list_widget.selectedItems()
+            )
+            dialog.accept()
+
+        def execute_all() -> None:
+            chosen.extend(range(len(candidates)))
+            dialog.accept()
+
+        for label, callback in [
+            ("選択を実行", execute_selected),
+            ("全件を実行", execute_all),
+            ("キャンセル", dialog.reject),
+        ]:
+            button = QPushButton(label)
+            button.setAutoDefault(False)
+            button.setDefault(False)
+            button.clicked.connect(callback)
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        self._shape_preview = []
+        if not accepted or not chosen:
+            self.status_changed.emit("図形追従をキャンセルしました")
+            self.update()
+            return
+        self.begin_change()
+        self.document.layers.ensure("図形")
+        created = []
+        for index in chosen:
+            annotation = self.service.create(
+                self.page_index, kind, candidates[index].rect, ""
+            )
+            annotation.layer = "図形"
+            self.document.annotations.append(annotation)
+            created.append(annotation)
+        self.selected_ids = {annotation.id for annotation in created}
+        self.edit_mode = "size"
+        self.status_changed.emit(f"図形追従: {len(created)}件フィットしました")
+        self.mark_changed()
 
     def start_mirror_line(self, mirror_shape: bool) -> None:
         if not self.selected_annotations():
@@ -1838,6 +1894,7 @@ class MainWindow(QMainWindow):
         self._add_action(
             toolbar, "図形追従（楕円）", lambda: self.start_shape_fit("ellipse")
         )
+        self._add_action(toolbar, "全体を選択", self.shape_fit_whole_page)
         toolbar.addSeparator()
         self.mirror_shape_checkbox = QCheckBox("図形もミラー")
         self.mirror_shape_checkbox.setChecked(True)
@@ -1975,7 +2032,17 @@ class MainWindow(QMainWindow):
     def start_shape_fit(self, kind: str) -> None:
         self.canvas.pending_shape_fit = kind
         self.statusBar().showMessage(
-            "部品をクリック、または周囲をドラッグで囲んでください"
+            "範囲をドラッグで指定してください。全体は「全体を選択」ボタン"
+        )
+
+    def shape_fit_whole_page(self) -> None:
+        if not self.document:
+            return
+        kind = self.canvas.pending_shape_fit or "rectangle"
+        self.canvas.pending_shape_fit = None
+        info = self.document.page_info(self.canvas.page_index)
+        self.canvas.run_shape_fit(
+            Rect(0, 0, info.width_pt, info.height_pt), kind
         )
 
     def start_create(self, kind: str) -> None:
