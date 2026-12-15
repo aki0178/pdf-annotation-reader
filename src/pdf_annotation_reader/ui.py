@@ -125,6 +125,8 @@ class Canvas(QWidget):
         self.reference_point: tuple[float, float] | None = None
         self.pending_reference_line: tuple[tuple[float, float], tuple[float, float]] | None = None
         self.pending_reference_point: tuple[float, float] | None = None
+        self._line_start_pdf: tuple[float, float] | None = None
+        self._line_preview: dict | None = None
         self.clipboard: list[Annotation] = []
         self.pending_rectangle: dict | None = None
         self._page_pixmap: QPixmap | None = None
@@ -386,6 +388,17 @@ class Canvas(QWidget):
             painter.drawLine(point + QPointF(-8, 0), point + QPointF(8, 0))
             painter.drawLine(point + QPointF(0, -8), point + QPointF(0, 8))
             painter.restore()
+        if self._line_preview:
+            painter.save()
+            painter.setPen(QPen(QColor("#DC2626"), 2, Qt.PenStyle.DashLine))
+            painter.drawLine(
+                self._line_preview["start_screen"],
+                self._line_preview["current_screen"],
+            )
+            painter.setBrush(QColor("#DC2626"))
+            painter.drawEllipse(self._line_preview["start_screen"], 3.5, 3.5)
+            painter.drawEllipse(self._line_preview["current_screen"], 3.5, 3.5)
+            painter.restore()
         if self._drag and self._drag.get("type") == "transform_line":
             painter.save()
             painter.setPen(QPen(QColor("#DC2626"), 2, Qt.PenStyle.DashLine))
@@ -622,16 +635,50 @@ class Canvas(QWidget):
             return
         if self.transform_mode:
             if self.transform_mode in {"mirror_line", "align_to_line"}:
-                # 基準線コマンドは、矩形選択のようにドラッグして線を引く。
-                self._drag = {
-                    "type": "transform_line",
-                    "mode": self.transform_mode,
-                    "start_pdf": pdf_point,
-                    "current_pdf": pdf_point,
-                    "start_screen": screen_point,
-                    "current_screen": screen_point,
-                }
-                self.status_changed.emit("ドラッグして基準線を引いてください")
+                # 基準線はクリックで開始、もう一度クリックで線を描画する。
+                # Enter前にクリックすると最初の線は消え、再描画開始になる。
+                if self._line_start_pdf is None:
+                    self.reference_line = None
+                    self.pending_reference_line = None
+                    self._line_start_pdf = pdf_point
+                    self._line_preview = {
+                        "start_screen": screen_point,
+                        "current_screen": screen_point,
+                    }
+                    self.status_changed.emit(
+                        "基準線の始点を置きました。もう一度クリックで終点"
+                    )
+                else:
+                    line_a = self._line_start_pdf
+                    line_b = pdf_point
+                    length = math.hypot(
+                        line_b[0] - line_a[0], line_b[1] - line_a[1]
+                    )
+                    if length < 1:
+                        self.status_changed.emit(
+                            "基準線が短すぎます。もう一度クリックしてください"
+                        )
+                        self.update()
+                        return
+                    if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                        snap = float(
+                            self.config.get("rotation.shift_snap_degrees", 15)
+                        )
+                        angle = math.degrees(
+                            math.atan2(line_b[1] - line_a[1], line_b[0] - line_a[0])
+                        )
+                        snapped = math.radians(snap_angle(angle, snap))
+                        line_b = (
+                            line_a[0] + length * math.cos(snapped),
+                            line_a[1] + length * math.sin(snapped),
+                        )
+                    self.reference_line = (line_a, line_b)
+                    self.pending_reference_line = (line_a, line_b)
+                    self._line_start_pdf = None
+                    self._line_preview = None
+                    self.status_changed.emit(
+                        "基準線を描画しました。Enterで決定、クリックで再描画、Escで中止"
+                    )
                 self.update()
                 return
             if self.transform_mode in {"point_symmetry", "move_to_point"}:
@@ -747,6 +794,31 @@ class Canvas(QWidget):
         )
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._line_start_pdf is not None and self.document:
+            start_screen = self.pdf_to_screen(*self._line_start_pdf)
+            current_screen = event.position()
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                pdf_point = self.screen_to_pdf(current_screen)
+                line_a = self._line_start_pdf
+                length = math.hypot(
+                    pdf_point[0] - line_a[0], pdf_point[1] - line_a[1]
+                )
+                if length >= 1:
+                    snap = float(self.config.get("rotation.shift_snap_degrees", 15))
+                    angle = math.degrees(
+                        math.atan2(pdf_point[1] - line_a[1], pdf_point[0] - line_a[0])
+                    )
+                    snapped = math.radians(snap_angle(angle, snap))
+                    current_screen = self.pdf_to_screen(
+                        line_a[0] + length * math.cos(snapped),
+                        line_a[1] + length * math.sin(snapped),
+                    )
+            self._line_preview = {
+                "start_screen": start_screen,
+                "current_screen": current_screen,
+            }
+            self.update()
+            return
         if self.pending_rectangle and self.document:
             self._update_rectangle_selection(
                 self.pending_rectangle,
@@ -1005,7 +1077,7 @@ class Canvas(QWidget):
         self.pending_reference_point = None
         self.pending_reference_line = None
         self.pending_reference_point = None
-        self.status_changed.emit("ドラッグして基準線を作成してください。Enterで実行")
+        self.status_changed.emit("クリックで基準線の始点を置いてください")
 
     def start_point_symmetry(self, mirror_shape: bool) -> None:
         if not self.selected_annotations():
@@ -1066,7 +1138,7 @@ class Canvas(QWidget):
         self.transform_points.clear()
         self.pending_reference_line = None
         self.pending_reference_point = None
-        self.status_changed.emit("ドラッグして基準線を作成してください。Enterで実行")
+        self.status_changed.emit("クリックで基準線の始点を置いてください")
 
     def _apply_move_to_point(self, point: tuple[float, float]) -> None:
         selected = self.selected_annotations()
@@ -1170,6 +1242,8 @@ class Canvas(QWidget):
             self.reference_point = None
             self.pending_kind = None
             self.pending_rectangle = None
+            self._line_start_pdf = None
+            self._line_preview = None
             self._drag = None
             self.selected_ids.clear()
             self.edit_mode = "size"
@@ -1184,6 +1258,8 @@ class Canvas(QWidget):
                 line_a, line_b = self.pending_reference_line
                 self.transform_mode = None
                 self.pending_reference_line = None
+                self._line_start_pdf = None
+                self._line_preview = None
                 self.setCursor(Qt.CursorShape.ArrowCursor)
                 if mode == "mirror_line":
                     self._apply_mirror_line(line_a, line_b)
