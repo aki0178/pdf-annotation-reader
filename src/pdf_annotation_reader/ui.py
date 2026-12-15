@@ -1454,38 +1454,15 @@ class TextResultsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(
             QLabel(
-                f"{len(results)}件。その場で編集できます。Enterで改行"
-                "（行ごとに別注釈になります）。チェックで複数選択。"
+                f"{len(results)}件。普通のテキストエディタのように編集できます。"
+                "1行が1注釈になります。"
             )
         )
-        # 一覧そのものを編集可能にする。行ごとにチェック＋複数行テキスト。
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        rows_widget = QWidget()
-        rows_layout = QVBoxLayout(rows_widget)
-        rows_layout.setContentsMargins(4, 4, 4, 4)
-        self._row_checks: list[QCheckBox] = []
-        self._row_editors: list[QTextEdit] = []
-        for index, item in enumerate(results):
-            row = QHBoxLayout()
-            check = QCheckBox()
-            if item.source == "ocr":
-                check.setToolTip(f"信頼度 {item.confidence:.0f}")
-            editor = QTextEdit()
-            editor.setPlainText(item.text)
-            editor.setTabChangesFocus(True)
-            self._fit_editor_height(editor)
-            editor.textChanged.connect(
-                lambda i=index, e=editor: self._on_row_changed(i, e)
-            )
-            row.addWidget(check)
-            row.addWidget(editor, 1)
-            rows_layout.addLayout(row)
-            self._row_checks.append(check)
-            self._row_editors.append(editor)
-        rows_layout.addStretch(1)
-        scroll.setWidget(rows_widget)
-        layout.addWidget(scroll, 1)
+        # 結果全体を1つのテキストエディタで編集する。
+        self.editor = QTextEdit()
+        self.editor.setPlainText("\n".join(item.text for item in results))
+        self.editor.setTabChangesFocus(False)
+        layout.addWidget(self.editor, 1)
         options = QHBoxLayout()
         options.addWidget(QLabel("注釈の種類"))
         self.kind_combo = QComboBox()
@@ -1517,26 +1494,87 @@ class TextResultsDialog(QDialog):
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
-    @staticmethod
-    def _fit_editor_height(editor: QTextEdit) -> None:
-        lines = max(1, editor.toPlainText().count("\n") + 1)
-        editor.setFixedHeight(14 + lines * 22)
-
-    def _on_row_changed(self, index: int, editor: QTextEdit) -> None:
-        self.results[index].text = editor.toPlainText()
-        self._fit_editor_height(editor)
+    def _editor_lines(self) -> list[tuple[int, str]]:
+        """編集欄の各行を (元の結果index, 文字) で返す。"""
+        lines = self.editor.toPlainText().splitlines()
+        result: list[tuple[int, str]] = []
+        for line_index, line in enumerate(lines):
+            if not line.strip():
+                continue
+            source_index = min(line_index, len(self.results) - 1) if self.results else 0
+            result.append((source_index, line))
+        return result
 
     def _sync_edits(self) -> None:
-        for index, editor in enumerate(self._row_editors):
-            self.results[index].text = editor.toPlainText()
+        # 透明テキスト層書き出し用に、行と元の結果を対応付けて反映する。
+        for source_index, line in self._editor_lines():
+            if 0 <= source_index < len(self.results):
+                self.results[source_index].text = line
 
     def _selected_results(self) -> list[OcrText]:
-        self._sync_edits()
-        return [
-            self.results[index]
-            for index, check in enumerate(self._row_checks)
-            if check.isChecked()
-        ]
+        cursor = self.editor.textCursor()
+        if not cursor.hasSelection():
+            return []
+        start = cursor.selectionStart()
+        end = cursor.selectionEnd()
+        text = self.editor.toPlainText()
+        start_line = text[:start].count("\n")
+        end_line = text[:end].count("\n")
+        selected = []
+        for line_index, (source_index, line) in enumerate(self._editor_lines()):
+            # 空行を除いた行番号と元の行番号がずれる場合があるため、
+            # 選択範囲内の行を文字位置で判定する。
+            pass
+        # 行単位で選択範囲と重なるものを取る。
+        offset = 0
+        for line_index, line in enumerate(text.splitlines()):
+            line_start = offset
+            line_end = offset + len(line)
+            offset = line_end + 1
+            if not line.strip():
+                continue
+            if line_end >= start and line_start <= end:
+                source_index = (
+                    min(line_index, len(self.results) - 1) if self.results else 0
+                )
+                base = self.results[source_index]
+                selected.append(
+                    OcrText(
+                        text=line,
+                        rect=base.rect,
+                        confidence=base.confidence,
+                        source=base.source,
+                    )
+                )
+        return selected
+
+    def _all_results(self) -> list[OcrText]:
+        text = self.editor.toPlainText()
+        results = []
+        for line_index, line in enumerate(text.splitlines()):
+            if not line.strip():
+                continue
+            source_index = (
+                min(line_index, len(self.results) - 1) if self.results else 0
+            )
+            base = self.results[source_index]
+            # 元の結果より行が増えた分は、下へずらして配置する。
+            extra = max(0, line_index - (len(self.results) - 1))
+            rect = Rect(
+                base.rect.x,
+                base.rect.y + extra * (base.rect.height + 8),
+                base.rect.width,
+                base.rect.height,
+            )
+            results.append(
+                OcrText(
+                    text=line,
+                    rect=rect,
+                    confidence=base.confidence,
+                    source=base.source,
+                )
+            )
+        return results
 
     def _output(self, results: list[OcrText]) -> None:
         if not results or not self.window.document:
@@ -1583,8 +1621,7 @@ class TextResultsDialog(QDialog):
         self._output(self._selected_results())
 
     def _output_all(self) -> None:
-        self._sync_edits()
-        self._output(self.results)
+        self._output(self._all_results())
 
     def _copy_selected(self) -> None:
         text = "\n".join(item.text for item in self._selected_results())
