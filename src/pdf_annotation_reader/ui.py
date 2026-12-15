@@ -146,6 +146,11 @@ class Canvas(QWidget):
             )
         ]
 
+    @property
+    def in_work_mode(self) -> bool:
+        """テキストや図形を選択してから編集終了までを作業モードと呼ぶ。"""
+        return bool(self.selected_ids)
+
     def selected_annotations(self) -> list[Annotation]:
         return [
             annotation
@@ -470,6 +475,14 @@ class Canvas(QWidget):
                 "copied": False,
                 "moved": False,
             }
+        elif self.in_work_mode and not (
+            modifiers & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.AltModifier)
+        ):
+            # 作業モードから抜ける空白クリックはキャンセルのみ。
+            # 矩形選択モードには入らない。
+            self.selected_ids.clear()
+            self.edit_mode = "size"
+            self.status_changed.emit("作業モードを終了しました")
         else:
             if not (modifiers & Qt.KeyboardModifier.ShiftModifier):
                 self.selected_ids.clear()
