@@ -91,10 +91,34 @@ class Canvas(QWidget):
         self._page_pixmap: QPixmap | None = None
         self._font_cache: dict[tuple[str, int], QFont] = {}
         self._perf: dict | None = None
+        self._paint_marks: list[tuple[str, float]] = []
         self._drag: dict | None = None
         self.setMinimumSize(700, 900)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
+        # 初回テキスト描画でフォント解決が走って数秒かかる場合があるため、
+        # 起動時に既定フォントを一度だけ温めておく。
+        try:
+            warmup_font = QFont(
+                str(config.get("annotation.font_family", "MS Pゴシック"))
+            )
+            warmup_font.setPixelSize(
+                max(1, round(float(config.get("annotation.font_size_pt", 12))))
+            )
+            QFontMetricsF(warmup_font).horizontalAdvance("あa")
+            warmup_pixmap = QPixmap(64, 32)
+            warmup_painter = QPainter(warmup_pixmap)
+            warmup_painter.setFont(warmup_font)
+            warmup_painter.drawText(0, 16, "あa")
+            warmup_painter.end()
+            self._font_cache[
+                (
+                    str(config.get("annotation.font_family", "MS Pゴシック")),
+                    max(1, round(float(config.get("annotation.font_size_pt", 12)))),
+                )
+            ] = warmup_font
+        except Exception:
+            pass
 
     @property
     def margin(self) -> float:
@@ -203,6 +227,14 @@ class Canvas(QWidget):
             parts.append(f"{name} {(stamp - previous) * 1000:.0f}ms")
             previous = stamp
         parts.append(f"描画 {(now - previous) * 1000:.0f}ms")
+        if len(self._paint_marks) > 1:
+            paint_parts = []
+            paint_previous = self._paint_marks[0][1]
+            for name, stamp in self._paint_marks[1:]:
+                paint_parts.append(f"{name} {(stamp - paint_previous) * 1000:.0f}ms")
+                paint_previous = stamp
+            paint_parts.append(f"その他 {(now - paint_previous) * 1000:.0f}ms")
+            parts.append("描画内訳[" + ", ".join(paint_parts) + "]")
         total = (now - perf["start"]) * 1000
         annotation_count = len(self.document.annotations) if self.document else 0
         pixmap_size = (
@@ -219,7 +251,7 @@ class Canvas(QWidget):
         )
         self.status_changed.emit(message)
         try:
-            with open("perf.log", "a", encoding="utf-8") as log:
+            with open("perf.log", "a", encoding="utf-8-sig") as log:
                 log.write(message + "\n")
         except OSError:
             pass
@@ -255,7 +287,9 @@ class Canvas(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         paint_started = time.perf_counter()
+        self._paint_marks = [("開始", paint_started)]
         painter = QPainter(self)
+        self._paint_marks.append(("QPainter生成", time.perf_counter()))
         painter.fillRect(event.rect(), QColor("#E5E7EB"))
         if not self.document or not self._page_pixmap:
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "PDFを開いてください")
@@ -279,6 +313,7 @@ class Canvas(QWidget):
                 exposed.height(),
             )
             painter.drawPixmap(exposed, self._page_pixmap, source)
+        self._paint_marks.append(("ページ画像", time.perf_counter()))
         painter.setPen(QPen(QColor("#9CA3AF"), 1))
         painter.drawRect(page_rect)
         exposed_pdf = Rect(
@@ -290,11 +325,13 @@ class Canvas(QWidget):
         for annotation in annotations:
             if annotation_bounds(annotation).intersects(exposed_pdf):
                 self._draw_annotation(painter, annotation)
+        self._paint_marks.append(("注釈描画", time.perf_counter()))
         for annotation in annotations:
             if annotation.id in self.selected_ids and annotation_bounds(
                 annotation
             ).intersects(exposed_pdf):
                 self._draw_selection(painter, annotation)
+        self._paint_marks.append(("選択描画", time.perf_counter()))
         if self.reference_line:
             painter.save()
             painter.setPen(QPen(QColor("#DC2626"), 1.5, Qt.PenStyle.DashLine))
