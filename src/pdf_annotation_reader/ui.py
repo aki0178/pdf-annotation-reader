@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QColorDialog,
     QCheckBox,
+    QDialogButtonBox,
     QComboBox,
     QDockWidget,
     QDialog,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QTextEdit,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -60,6 +62,43 @@ from .history import History
 from .models import Annotation, Rect
 from .ocr import OcrText
 from .pdf_core import PdfDocument
+
+
+class _EnterAcceptTextEdit(QTextEdit):
+    """Enterで決定、Shift+Enterで改行するテキスト入力。"""
+
+    def __init__(self, dialog: QDialog, parent=None):
+        super().__init__(parent)
+        self._dialog = dialog
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                super().keyPressEvent(event)
+            else:
+                self._dialog.accept()
+            return
+        super().keyPressEvent(event)
+
+
+def edit_text_dialog(parent, title: str, initial: str) -> tuple[str, bool]:
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(title)
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(QLabel("Enterで決定、Shift+Enterで改行"))
+    editor = _EnterAcceptTextEdit(dialog)
+    editor.setPlainText(initial)
+    editor.selectAll()
+    layout.addWidget(editor)
+    buttons = QDialogButtonBox(
+        QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+    )
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    editor.setFocus()
+    ok = dialog.exec() == QDialog.DialogCode.Accepted
+    return editor.toPlainText(), ok
 
 
 class Canvas(QWidget):
@@ -554,7 +593,7 @@ class Canvas(QWidget):
         if self.pending_kind in {"text", "textbox"}:
             kind = self.pending_kind
             self.pending_kind = None
-            text, ok = QInputDialog.getMultiLineText(self, "注釈テキスト", "テキスト", "")
+            text, ok = edit_text_dialog(self, "注釈テキスト", "")
             if ok:
                 self._perf_start("テキスト生成")
                 width = float(self.config.get("annotation.new_width_pt", 180))
@@ -895,9 +934,7 @@ class Canvas(QWidget):
             )
             text = ""
             if drag["kind"] in {"text", "textbox"}:
-                text, ok = QInputDialog.getMultiLineText(
-                    self, "注釈テキスト", "テキスト", ""
-                )
+                text, ok = edit_text_dialog(self, "注釈テキスト", "")
                 if not ok:
                     self.pending_kind = None
                     self.update()
@@ -947,9 +984,7 @@ class Canvas(QWidget):
             return
         annotation = self._hit_annotation(self.screen_to_pdf(event.position()))
         if annotation and annotation.kind in {"text", "textbox"}:
-            text, ok = QInputDialog.getMultiLineText(
-                self, "注釈テキスト", "テキスト", annotation.text
-            )
+            text, ok = edit_text_dialog(self, "注釈テキスト", annotation.text)
             if ok:
                 self.begin_change()
                 annotation.text = text
