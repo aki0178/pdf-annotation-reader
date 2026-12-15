@@ -186,14 +186,31 @@ class Canvas(QWidget):
         if self.document:
             self.history.push(self.document.annotations)
 
-    def mark_changed(self) -> None:
-        self.update()
+    def mark_changed(self, dirty_pdf_rect: Rect | None = None) -> None:
+        if dirty_pdf_rect is None:
+            self.update()
+        else:
+            # 注釈周辺だけを再描画する。ページ全体を無効化すると、
+            # 大きな図面では表示範囲外まで描き直して数秒かかる。
+            pad = 24.0
+            top_left = self.pdf_to_screen(
+                dirty_pdf_rect.x - pad, dirty_pdf_rect.y - pad
+            )
+            bottom_right = self.pdf_to_screen(
+                dirty_pdf_rect.x2 + pad, dirty_pdf_rect.y2 + pad
+            )
+            self.update(
+                int(top_left.x()),
+                int(top_left.y()),
+                max(1, int(bottom_right.x() - top_left.x())),
+                max(1, int(bottom_right.y() - top_left.y())),
+            )
         self.annotations_changed.emit()
         self.selection_changed.emit()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#E5E7EB"))
+        painter.fillRect(event.rect(), QColor("#E5E7EB"))
         if not self.document or not self._page_pixmap:
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "PDFを開いてください")
             return
@@ -217,12 +234,19 @@ class Canvas(QWidget):
             painter.drawPixmap(exposed, self._page_pixmap, source)
         painter.setPen(QPen(QColor("#9CA3AF"), 1))
         painter.drawRect(page_rect)
+        exposed_pdf = Rect(
+            *self.screen_to_pdf(QPointF(event.rect().x(), event.rect().y())),
+            event.rect().width() / max(self.zoom, 0.01),
+            event.rect().height() / max(self.zoom, 0.01),
+        )
         for annotation in self.current_annotations():
-            self._draw_annotation(painter, annotation)
+            if annotation_bounds(annotation).intersects(exposed_pdf):
+                self._draw_annotation(painter, annotation)
         selected = self.selected_annotations()
         if selected:
             for annotation in selected:
-                self._draw_selection(painter, annotation)
+                if annotation_bounds(annotation).intersects(exposed_pdf):
+                    self._draw_selection(painter, annotation)
         if self.reference_line:
             painter.save()
             painter.setPen(QPen(QColor("#DC2626"), 1.5, Qt.PenStyle.DashLine))
@@ -414,7 +438,7 @@ class Canvas(QWidget):
                 self.document.annotations.append(annotation)
                 self.selected_ids = {annotation.id}
                 self.edit_mode = "size"
-                self.mark_changed()
+                self.mark_changed(annotation.rect)
             return
         if self.pending_kind:
             self._drag = {
@@ -619,7 +643,7 @@ class Canvas(QWidget):
             self.selected_ids = {annotation.id}
             self.edit_mode = "size"
             self.pending_kind = None
-            self.mark_changed()
+            self.mark_changed(annotation.rect)
             return
         if drag["type"] == "rectangle":
             start = drag["start_pdf"]
@@ -787,7 +811,7 @@ class Canvas(QWidget):
                 annotation.text = text
                 annotation.dirty = True
                 self.selected_ids = {annotation.id}
-                self.mark_changed()
+                self.mark_changed(annotation.rect)
 
     def start_mirror_line(self, mirror_shape: bool) -> None:
         if not self.selected_annotations():
