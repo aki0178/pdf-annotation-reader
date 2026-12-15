@@ -1455,7 +1455,7 @@ class TextResultsDialog(QDialog):
         layout.addWidget(
             QLabel(
                 f"{len(results)}件。複数選択できます。"
-                "ダブルクリックで編集（改行すると別注釈になります）。"
+                "下の編集欄で改行できます（行ごとに別注釈になります）。"
             )
         )
         self.list_widget = QListWidget()
@@ -1466,8 +1466,17 @@ class TextResultsDialog(QDialog):
             if item.source == "ocr":
                 list_item.setToolTip(f"信頼度 {item.confidence:.0f}")
             self.list_widget.addItem(list_item)
-        self.list_widget.itemDoubleClicked.connect(self._edit_item)
         layout.addWidget(self.list_widget)
+        layout.addWidget(QLabel("選択中の文字を編集（Enterで改行）"))
+        self.editor = QTextEdit()
+        self.editor.setMaximumHeight(90)
+        self._editor_index: int | None = None
+        self._loading_editor = False
+        layout.addWidget(self.editor)
+        self.list_widget.currentItemChanged.connect(self._on_current_changed)
+        self.editor.textChanged.connect(self._on_editor_changed)
+        if results:
+            self.list_widget.setCurrentRow(0)
         options = QHBoxLayout()
         options.addWidget(QLabel("注釈の種類"))
         self.kind_combo = QComboBox()
@@ -1492,36 +1501,31 @@ class TextResultsDialog(QDialog):
             ("閉じる", self.close),
         ]:
             button = QPushButton(label)
+            # Enterで出力されないよう、既定ボタンにしない。出力はボタン押下のみ。
+            button.setAutoDefault(False)
+            button.setDefault(False)
             button.clicked.connect(callback)
             buttons.addWidget(button)
         layout.addLayout(buttons)
 
-    def _edit_item(self, list_item: QListWidgetItem) -> None:
-        index = list_item.data(Qt.ItemDataRole.UserRole)
-        if index is None:
+    def _on_current_changed(self, current, _previous) -> None:
+        if current is None:
+            self._editor_index = None
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("抽出結果を編集")
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(
-            QLabel("改行すると、行ごとに別な注釈として出力されます。Ctrl+Enterで決定")
-        )
-        editor = QTextEdit()
-        editor.setPlainText(self.results[index].text)
-        layout.addWidget(editor)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        shortcut = QShortcut(QKeySequence("Ctrl+Return"), dialog)
-        shortcut.activated.connect(dialog.accept)
-        editor.setFocus()
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.results[index].text = editor.toPlainText()
-            list_item.setText(self.results[index].text.replace("\n", " ⏎ "))
+        index = current.data(Qt.ItemDataRole.UserRole)
+        self._editor_index = index
+        self._loading_editor = True
+        self.editor.setPlainText(self.results[index].text)
+        self._loading_editor = False
+
+    def _on_editor_changed(self) -> None:
+        if self._loading_editor or self._editor_index is None:
+            return
+        text = self.editor.toPlainText()
+        self.results[self._editor_index].text = text
+        list_item = self.list_widget.item(self._editor_index)
+        if list_item is not None:
+            list_item.setText(text.replace("\n", " ⏎ "))
 
     def _sync_edits(self) -> None:
         # 編集はダイアログで即時反映済み。互換のため残す。
