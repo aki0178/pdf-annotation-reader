@@ -62,6 +62,7 @@ from .history import History
 from .models import Annotation, Rect
 from .ocr import OcrText
 from .pdf_core import PdfDocument
+from .shape_detection import ShapeDetectionService
 
 
 class _EnterAcceptTextEdit(QTextEdit):
@@ -118,6 +119,7 @@ class Canvas(QWidget):
         self.selected_ids: set[str] = set()
         self.edit_mode = "size"  # size / angle
         self.pending_kind: str | None = None
+        self.pending_shape_fit: str | None = None
         self.transform_mode: str | None = None
         self.transform_points: list[tuple[float, float]] = []
         self.mirror_shape = True
@@ -623,6 +625,16 @@ class Canvas(QWidget):
                 self.mark_changed(annotation.rect)
                 self._perf_mark("一覧・クイック編集更新")
             return
+        if self.pending_shape_fit:
+            self._drag = {
+                "type": "shape_fit",
+                "kind": self.pending_shape_fit,
+                "start_pdf": pdf_point,
+                "current_pdf": pdf_point,
+                "start_screen": screen_point,
+                "current_screen": screen_point,
+            }
+            return
         if self.pending_kind:
             self._drag = {
                 "type": "create",
@@ -992,7 +1004,55 @@ class Canvas(QWidget):
             return
         drag = self._drag
         self._drag = None
-        if drag and drag.get("type") == "create" and self.document:
+        if drag and drag.get("type") == "shape_fit" and self.document:
+            start = drag["start_pdf"]
+            current = self.screen_to_pdf(event.position())
+            if abs(current[0] - start[0]) < 5 and abs(current[1] - start[1]) < 5:
+                # クリック指定: 周囲を探索範囲にする。
+                region = Rect(start[0] - 100, start[1] - 100, 200, 200)
+            else:
+                region = Rect(
+                    min(start[0], current[0]),
+                    min(start[1], current[1]),
+                    abs(current[0] - start[0]),
+                    abs(current[1] - start[1]),
+                )
+            self.pending_shape_fit = None
+            try:
+                candidates = ShapeDetectionService(self.config).detect(
+                    self.document.doc[self.page_index], region
+                )
+            except Exception as error:
+                self.status_changed.emit(f"図形検出に失敗しました: {error}")
+                self.update()
+                return
+            if not candidates:
+                self.status_changed.emit("図形を検出できませんでした")
+                self.update()
+                return
+            # クリック点を含む候補を優先し、なければ最大候補を使う。
+            chosen = next(
+                (
+                    candidate
+                    for candidate in candidates
+                    if candidate.rect.contains(start[0], start[1])
+                ),
+                candidates[0],
+            )
+            self.begin_change()
+            self.document.layers.ensure("図形")
+            annotation = self.service.create(
+                self.page_index, drag["kind"], chosen.rect, ""
+            )
+            annotation.layer = "図形"
+            self.document.annotations.append(annotation)
+            self.selected_ids = {annotation.id}
+            self.edit_mode = "size"
+            self.status_changed.emit(
+                f"図形追従: {chosen.rect.width:.0f}x{chosen.rect.height:.0f}pt にフィット"
+            )
+            self.mark_changed(annotation.rect)
+        elif drag and drag.get("type") == "create" and self.document:
             start = drag["start_pdf"]
             current = drag["current_pdf"]
             width = abs(current[0] - start[0])
@@ -1241,6 +1301,7 @@ class Canvas(QWidget):
             self.reference_line = None
             self.reference_point = None
             self.pending_kind = None
+            self.pending_shape_fit = None
             self.pending_rectangle = None
             self._line_start_pdf = None
             self._line_preview = None
@@ -1690,6 +1751,12 @@ class MainWindow(QMainWindow):
         self._add_action(toolbar, "テキストボックス", lambda: self.start_create("textbox"))
         self._add_action(toolbar, "長方形", lambda: self.start_create("rectangle"))
         self._add_action(toolbar, "楕円", lambda: self.start_create("ellipse"))
+        self._add_action(
+            toolbar, "図形追従（長方形）", lambda: self.start_shape_fit("rectangle")
+        )
+        self._add_action(
+            toolbar, "図形追従（楕円）", lambda: self.start_shape_fit("ellipse")
+        )
         toolbar.addSeparator()
         self.mirror_shape_checkbox = QCheckBox("図形もミラー")
         self.mirror_shape_checkbox.setChecked(True)
@@ -1823,6 +1890,12 @@ class MainWindow(QMainWindow):
         maximum = float(self.config.get("viewer.max_zoom", 8.0))
         self.canvas.zoom = max(minimum, min(maximum, self.canvas.zoom * factor))
         self.canvas.refresh_page()
+
+    def start_shape_fit(self, kind: str) -> None:
+        self.canvas.pending_shape_fit = kind
+        self.statusBar().showMessage(
+            "部品をクリック、または周囲をドラッグで囲んでください"
+        )
 
     def start_create(self, kind: str) -> None:
         self.canvas.pending_kind = kind
